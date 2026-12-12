@@ -1,6 +1,10 @@
 # Your own game and everything made from it never goes into the repository.
 game/*
 !game/intro/
+movies/
+textures/SLUS-20459/
+README_HD_MOVIES.txt
+README_HD_TEXTURES.txt
 saves/
 captures/
 play_shots*/

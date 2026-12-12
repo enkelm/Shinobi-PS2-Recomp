@@ -27,10 +27,14 @@ extern "C"
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 #endif
 
 namespace ps2x::intro
@@ -344,7 +348,10 @@ namespace ps2x::intro
 
         AVFormatContext *fmt = nullptr;
         AVCodecContext *vctx = nullptr;
+        AVBufferRef *hwDevCtx = nullptr;
+        AVPixelFormat hwPixFmt = AV_PIX_FMT_NONE;
         SwsContext *sws = nullptr;
+        AVPixelFormat swsSrcFmt = AV_PIX_FMT_NONE;
         int videoStream = -1;
         uint32_t width = 0, height = 0;
         double timeBase = 0.0;
@@ -358,8 +365,12 @@ namespace ps2x::intro
 
         void run()
         {
+#if defined(__APPLE__)
+            pthread_setname_np("HDVideoDecode");
+#endif
             AVPacket *pkt = av_packet_alloc();
             AVFrame *frame = av_frame_alloc();
+            AVFrame *swFrame = av_frame_alloc();
             for (;;)
             {
                 {
@@ -373,7 +384,7 @@ namespace ps2x::intro
                 {
                     avcodec_send_packet(vctx, nullptr);
                     while (avcodec_receive_frame(vctx, frame) == 0)
-                        pushFrame(frame);
+                        pushFrame(frame, swFrame);
                     std::lock_guard<std::mutex> lock(mutex);
                     ended = true;
                     break;
@@ -383,19 +394,39 @@ namespace ps2x::intro
                     if (avcodec_send_packet(vctx, pkt) == 0)
                     {
                         while (avcodec_receive_frame(vctx, frame) == 0)
-                            pushFrame(frame);
+                            pushFrame(frame, swFrame);
                     }
                 }
                 av_packet_unref(pkt);
             }
+            av_frame_free(&swFrame);
             av_frame_free(&frame);
             av_packet_free(&pkt);
         }
 
-        void pushFrame(AVFrame *frame)
+        void pushFrame(AVFrame *frame, AVFrame *swFrame)
         {
+            AVFrame *src = frame;
+            if (hwPixFmt != AV_PIX_FMT_NONE && frame->format == hwPixFmt)
+            {
+                av_frame_unref(swFrame);
+                if (av_hwframe_transfer_data(swFrame, frame, 0) < 0)
+                    return;
+                swFrame->best_effort_timestamp = frame->best_effort_timestamp;
+                src = swFrame;
+            }
+            const AVPixelFormat srcFmt = static_cast<AVPixelFormat>(src->format);
+            if (!sws || swsSrcFmt != srcFmt)
+            {
+                sws = sws_getCachedContext(sws, src->width, src->height, srcFmt,
+                                           static_cast<int>(width), static_cast<int>(height),
+                                           AV_PIX_FMT_RGBA, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+                swsSrcFmt = srcFmt;
+            }
+            if (!sws)
+                return;
             Picture pic;
-            const int64_t pts = frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : 0;
+            const int64_t pts = src->best_effort_timestamp != AV_NOPTS_VALUE ? src->best_effort_timestamp : 0;
             pic.time = static_cast<double>(pts) * timeBase;
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -408,7 +439,7 @@ namespace ps2x::intro
             pic.rgba.resize(static_cast<size_t>(width) * height * 4u);
             uint8_t *dstData[4] = {pic.rgba.data(), nullptr, nullptr, nullptr};
             int dstLinesize[4] = {static_cast<int>(width * 4u), 0, 0, 0};
-            sws_scale(sws, frame->data, frame->linesize, 0, static_cast<int>(height), dstData, dstLinesize);
+            sws_scale(sws, src->data, src->linesize, 0, src->height, dstData, dstLinesize);
             std::lock_guard<std::mutex> lock(mutex);
             ready.push_back(std::move(pic));
         }
@@ -429,6 +460,8 @@ namespace ps2x::intro
                 sws_freeContext(m_impl->sws);
             if (m_impl->vctx)
                 avcodec_free_context(&m_impl->vctx);
+            if (m_impl->hwDevCtx)
+                av_buffer_unref(&m_impl->hwDevCtx);
             if (m_impl->fmt)
                 avformat_close_input(&m_impl->fmt);
         }
@@ -460,16 +493,49 @@ namespace ps2x::intro
             return nullptr;
         }
         AVCodecContext *vctx = avcodec_alloc_context3(vCodec);
-        if (!vctx || avcodec_parameters_to_context(vctx, fmt->streams[vIdx]->codecpar) < 0 ||
-            avcodec_open2(vctx, vCodec, nullptr) < 0)
+        if (!vctx || avcodec_parameters_to_context(vctx, fmt->streams[vIdx]->codecpar) < 0)
         {
             if (vctx)
                 avcodec_free_context(&vctx);
             avformat_close_input(&fmt);
             return nullptr;
         }
+        vctx->thread_count = 0; // auto multi-threaded decode if software fallback is used
+        vctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+
+        AVBufferRef *hwDevCtx = nullptr;
+        AVPixelFormat hwPixFmt = AV_PIX_FMT_NONE;
+#if defined(__APPLE__)
+        // Prefer Apple Silicon VideoToolbox hardware decoding for 1080p/4K HD movies (~0% CPU).
+        for (int i = 0;; ++i)
+        {
+            const AVCodecHWConfig *cfg = avcodec_get_hw_config(vCodec, i);
+            if (!cfg)
+                break;
+            if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+                cfg->device_type == AV_HWDEVICE_TYPE_VIDEOTOOLBOX)
+            {
+                if (av_hwdevice_ctx_create(&hwDevCtx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nullptr, nullptr, 0) == 0)
+                {
+                    hwPixFmt = cfg->pix_fmt;
+                    vctx->hw_device_ctx = av_buffer_ref(hwDevCtx);
+                }
+                break;
+            }
+        }
+#endif
+        if (avcodec_open2(vctx, vCodec, nullptr) < 0)
+        {
+            if (hwDevCtx)
+                av_buffer_unref(&hwDevCtx);
+            avcodec_free_context(&vctx);
+            avformat_close_input(&fmt);
+            return nullptr;
+        }
         if (vctx->width <= 0 || vctx->height <= 0)
         {
+            if (hwDevCtx)
+                av_buffer_unref(&hwDevCtx);
             avcodec_free_context(&vctx);
             avformat_close_input(&fmt);
             return nullptr;
@@ -480,12 +546,18 @@ namespace ps2x::intro
         Impl &impl = *video->m_impl;
         impl.fmt = fmt;
         impl.vctx = vctx;
+        impl.hwDevCtx = hwDevCtx;
+        impl.hwPixFmt = hwPixFmt;
         impl.videoStream = vIdx;
         impl.width = video->m_width = static_cast<uint32_t>(vctx->width);
         impl.height = video->m_height = static_cast<uint32_t>(vctx->height);
         impl.timeBase = av_q2d(fmt->streams[vIdx]->time_base);
-        impl.sws = sws_getContext(vctx->width, vctx->height, vctx->pix_fmt, vctx->width, vctx->height,
-                                  AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (hwPixFmt == AV_PIX_FMT_NONE)
+        {
+            impl.sws = sws_getContext(vctx->width, vctx->height, vctx->pix_fmt, vctx->width, vctx->height,
+                                      AV_PIX_FMT_RGBA, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+            impl.swsSrcFmt = vctx->pix_fmt;
+        }
         if (fmt->duration != AV_NOPTS_VALUE)
             video->m_seconds = static_cast<double>(fmt->duration) / static_cast<double>(AV_TIME_BASE);
 
@@ -543,7 +615,8 @@ namespace ps2x::intro
                 avformat_close_input(&afmt);
         }
 
-        std::fprintf(stderr, "[intro] %s (FFmpeg): %ux%u, %.1f s, sound %.1f s\n", path.c_str(), impl.width, impl.height,
+        std::fprintf(stderr, "[intro] %s (FFmpeg%s): %ux%u, %.1f s, sound %.1f s\n", path.c_str(),
+                     impl.hwPixFmt != AV_PIX_FMT_NONE ? "+VideoToolbox" : "", impl.width, impl.height,
                      video->m_seconds, static_cast<double>(video->m_audio.size()) / 2.0 / 48000.0);
         impl.worker = std::thread([&impl]() { impl.run(); });
         return video;

@@ -19,6 +19,9 @@
 namespace
 {
     const uint8_t *g_m4FramePixels = nullptr;
+    void *g_m4ExternalTex = nullptr;
+    void *g_m4ExternalEvent = nullptr;
+    uint64_t g_m4ExternalSignalVal = 0;
     uint32_t g_m4FrameWidth = 0;
     uint32_t g_m4FrameHeight = 0;
     bool g_m4FrameFresh = false;
@@ -1567,6 +1570,7 @@ extern std::atomic<uint64_t> g_ps2IopNs;
 extern std::atomic<uint64_t> g_ps2Vif1OtherWaitNs;
 
 std::atomic<uint64_t> g_ps2SwapCount{0}; // the game's own buffer swaps (sceGsSwapDBuff / Dc), exact
+std::atomic<uint64_t> g_ps2DeliveredFrames{0}; // real rendered frames delivered by GS/renderer to the presenter
 
 void ps2xFrameTimelineSwap(PS2Runtime *runtime)
 {
@@ -2005,7 +2009,6 @@ static void DumpPresentedFrame(uint64_t currentTick, const uint8_t *rgba, uint32
         s_lastHash = h;
     }
     ps2x::sysstats::noteFrameShown();
-    UpdateStatsTitle(currentTick);
     CaptureOnHotkey(currentTick, rgba, width, height, strideBytes);
     MarkOnHotkey(currentTick, rgba, width, height, strideBytes);
     // LOCAL PATCH: PS2X_FRAME_LOG=1 prints one line per presented frame: vsync tick, ms since the previous frame, mean
@@ -2363,8 +2366,40 @@ static void UploadVulkanFrame(Texture2D &tex, uint64_t currentTick, uint32_t &ou
         ps2x::pgs::frameStats(produced, dropped, waiting);
         mayTakeNew = waiting >= 2u;
     }
+#if defined(__APPLE__) && defined(PS2X_HAVE_METAL4)
+    {
+        void *extTex = nullptr;
+        void *extEvent = nullptr;
+        uint64_t extSignal = 0u;
+        uint64_t extSeq = 0u;
+        if (mayTakeNew && ps2x::pgs::takeMetalFrame(extTex, extEvent, extSignal, width, height, extSeq) &&
+            extTex != nullptr && width != 0u && height != 0u)
+        {
+            g_ps2DeliveredFrames.fetch_add(1u, std::memory_order_relaxed);
+            s_newFrames.fetch_add(1u, std::memory_order_relaxed);
+            PerfNoteFrame(true, currentTick);
+            ps2x::sysstats::noteFrameShown();
+            s_lastNewTick = currentTick;
+            g_m4ExternalTex = extTex;
+            g_m4ExternalEvent = extEvent;
+            g_m4ExternalSignalVal = extSignal;
+            g_m4FramePixels = nullptr;
+            g_m4FrameWidth = width;
+            g_m4FrameHeight = height;
+            g_m4FrameFresh = true;
+            ps2x::framegen::noteFrameTime(false);
+            s_width = width;
+            s_height = height;
+            { extern void ps2xNetFrame(); ps2xNetFrame(); }
+            outWidth = s_width;
+            outHeight = s_height;
+            return;
+        }
+    }
+#endif
     if (mayTakeNew && ps2x::pgs::takeFrame(s_frame, width, height, field) && width != 0u && height != 0u)
     {
+        g_ps2DeliveredFrames.fetch_add(1u, std::memory_order_relaxed);
         s_lastNewTick = currentTick;
         const uint8_t *pixels = s_frame.data();
         if (field && DeinterlaceEnabled())
@@ -2384,6 +2419,9 @@ static void UploadVulkanFrame(Texture2D &tex, uint64_t currentTick, uint32_t &ou
         }
         UpdateTexture(tex, pixels);
 #if defined(__APPLE__) && defined(PS2X_HAVE_METAL4)
+        g_m4ExternalTex = nullptr;
+        g_m4ExternalEvent = nullptr;
+        g_m4ExternalSignalVal = 0u;
         g_m4FramePixels = pixels;
         g_m4FrameWidth = width;
         g_m4FrameHeight = height;
@@ -2557,6 +2595,9 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
 
     UpdateTexture(tex, s_uploadBuffer.data());
 #if defined(__APPLE__) && defined(PS2X_HAVE_METAL4)
+    g_m4ExternalTex = nullptr;
+    g_m4ExternalEvent = nullptr;
+    g_m4ExternalSignalVal = 0u;
     g_m4FramePixels = s_uploadBuffer.data();
     g_m4FrameWidth = FB_WIDTH;
     g_m4FrameHeight = presentedHeight;
@@ -2567,6 +2608,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastHeight = presentedHeight;
     s_hasUploadedFrame = true;
 
+    g_ps2DeliveredFrames.fetch_add(1u, std::memory_order_relaxed);
     DumpPresentedFrame(currentTick, s_uploadBuffer.data(), std::min<uint32_t>(width, FB_WIDTH),
                        std::min<uint32_t>(presentedHeight, FB_HEIGHT), FB_WIDTH * 4u, displayFbp);
 }
@@ -4777,10 +4819,19 @@ void main()
         double fpsTime = 0.0;
         float fps = 0.0f;
         // statistics overlay (drawFps)
-        std::vector<float> gaps; // ms between game frames, the last 600
+        std::vector<float> gaps; // ms between delivered game frames, the last 600
         size_t gapNext = 0;
         uint64_t statFrames = 0, avgFrames0 = 0;
-        double statTime = 0.0, avgTime0 = 0.0, sysTime = 0.0;
+        double statTime = 0.0, avgTime0 = 0.0, sysTime = -10.0;
+        // Presented window frame statistics (true display/uncapped/framegen rate)
+        uint64_t presCount = 0, presRateFrames = 0, presAvg0 = 0;
+        double presRateTime = 0.0, presAvgTime0 = 0.0, presLastTime = 0.0;
+        float presFps = 0.0f;
+        std::vector<float> presGaps;
+        size_t presGapNext = 0;
+        double statsComputeTime = -10.0;
+        float cachedLow = 0.0f;
+        float cachedPresLow = 0.0f;
         int cpuPercent = -1;
         int gpuPercent = -1;
         float ramGb = -1.0f, vramGb = -1.0f;
@@ -4956,20 +5007,48 @@ void main()
         uint64_t fgCount0 = 0;
         double fgTime0 = 0.0, fgLast = 0.0;
 
-        // Game frames per second (display swaps), not the 60 Hz of the window.
+        // Real rendered game FPS + presented window FPS + CPU / GPU / RAM / VRAM overlay.
         void drawFps(const Rectangle &picture)
         {
+            (void)picture;
             const double now = GetTime();
-            const uint64_t frames = ::g_ps2SwapCount.load(std::memory_order_relaxed);
+            const uint64_t delivered = ::g_ps2DeliveredFrames.load(std::memory_order_relaxed);
+            const uint64_t frames = delivered > 0u ? delivered : ::g_ps2SwapCount.load(std::memory_order_relaxed);
             if (now - fpsTime >= 0.5)
             {
-                if (fpsTime > 0.0)
+                if (fpsTime > 0.0 && frames >= fpsFrames)
                     fps = static_cast<float>((frames - fpsFrames) / (now - fpsTime));
                 fpsFrames = frames;
                 fpsTime = now;
             }
-            // LOCAL PATCH: statistics overlay. The time between game frames is kept for the last 600 frames (the 1% lows are the
-            // average of the slowest 1% of them), the average counts from the first frame, CPU / RAM / VRAM are read once a second.
+            // Presented window frame rate (actual presenter loop cadence: 60 / 120 / 240 / 360+ / unlocked)
+            ++presCount;
+            if (presLastTime > 0.0 && now > presLastTime)
+            {
+                const float pgap = static_cast<float>((now - presLastTime) * 1000.0);
+                if (pgap < 1000.0f)
+                {
+                    if (presGaps.size() < 1200)
+                        presGaps.push_back(pgap);
+                    else
+                        presGaps[presGapNext++ % 1200] = pgap;
+                }
+            }
+            presLastTime = now;
+            if (presAvg0 == 0)
+            {
+                presAvg0 = presCount;
+                presAvgTime0 = now;
+            }
+            if (now - presRateTime >= 0.5)
+            {
+                if (presRateTime > 0.0 && presCount >= presRateFrames)
+                    presFps = static_cast<float>((presCount - presRateFrames) / (now - presRateTime));
+                presRateFrames = presCount;
+                presRateTime = now;
+            }
+            // LOCAL PATCH: statistics overlay. The time between delivered game frames is kept for the last 600 frames
+            // (1% lows = average of the slowest 1%), AVG counts from first frame, CPU / GPU / RAM / VRAM refresh at 1 Hz.
             if (frames != statFrames)
             {
                 if (statFrames != 0 && now > statTime)
@@ -5012,80 +5091,48 @@ void main()
                 vramGb = vram;
             }
             double avg = (avgFrames0 != 0 && now > avgTime0 + 1.0) ? static_cast<double>(frames - avgFrames0) / (now - avgTime0) : 0.0;
-            float low = 0.0f;
-            // LOCAL PATCH: with frame generation the overlay measures the pictures the screen really shows (one per window
-            // frame), not the game's 60: FPS, frame time, AVG and 1% LOW are those, and GAME is the game's own rate.
             const bool fgOn = ps2x::framegen::shownPerSecond() > 0.5f;
-            if (fgOn != fgWas)
+            const bool unlockedMode = (FpsTargetSetting() == 0u) && (presFps > fps + 5.0f);
+            const bool showPresentRate = fgOn || unlockedMode;
+            double presAvg = (presAvg0 != 0 && now > presAvgTime0 + 1.0)
+                                 ? static_cast<double>(presCount - presAvg0) / (now - presAvgTime0)
+                                 : 0.0;
+            // Recompute 1% lows and title bar text at 2 Hz using O(N) nth_element instead of sorting every presented frame.
+            if (now - statsComputeTime >= 0.5)
             {
-                fgWas = fgOn;
-                fgGaps.clear();
-                fgNext = 0;
-                fgCount0 = 0;
-                fgLast = 0.0;
-            }
-            float shownFps = 0.0f, shownMs = 0.0f, shownLow = 0.0f;
-            double shownAvg = 0.0;
-            if (fgOn)
-            {
-                if (fgLast > 0.0)
-                {
-                    const float gap = static_cast<float>((now - fgLast) * 1000.0);
-                    if (gap < 250.0f)
-                    {
-                        if (fgGaps.size() < 3600)
-                            fgGaps.push_back(gap);
-                        else
-                            fgGaps[fgNext++ % 3600] = gap;
-                    }
-                }
-                fgLast = now;
-                if (fgCount0 == 0)
-                {
-                    fgTime0 = now;
-                    fgCount0 = 1;
-                }
-                else
-                    ++fgCount0;
-                shownFps = ps2x::framegen::shownPerSecond();
-                shownMs = shownFps > 0.5f ? 1000.0f / shownFps : 0.0f;
-                if (now > fgTime0 + 1.0)
-                    shownAvg = static_cast<double>(fgCount0 - 1) / (now - fgTime0);
-                if (fgGaps.size() >= 300)
-                {
-                    std::vector<float> sorted(fgGaps);
-                    std::sort(sorted.begin(), sorted.end(), std::greater<float>());
-                    const size_t worst = std::max<size_t>(1, sorted.size() / 100);
+                statsComputeTime = now;
+                auto computeOnePercentLow = [](const std::vector<float> &samples) -> float {
+                    if (samples.size() < 60)
+                        return 0.0f;
+                    std::vector<float> buf(samples);
+                    const size_t worst = std::max<size_t>(1, buf.size() / 100);
+                    std::nth_element(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(worst), buf.end(),
+                                     std::greater<float>());
                     float sum = 0.0f;
                     for (size_t i = 0; i < worst; ++i)
-                        sum += sorted[i];
-                    shownLow = 1000.0f / (sum / static_cast<float>(worst));
-                }
-            }
-            if (gaps.size() >= 60)
-            {
-                std::vector<float> sorted(gaps);
-                std::sort(sorted.begin(), sorted.end(), std::greater<float>());
-                const size_t worst = std::max<size_t>(1, sorted.size() / 100);
-                float sum = 0.0f;
-                for (size_t i = 0; i < worst; ++i)
-                    sum += sorted[i];
-                low = 1000.0f / (sum / static_cast<float>(worst));
-            }
-            // The statistics go into the window's title bar (see g_ps2StatsTitle), nothing is drawn over the game.
-            char line[160];
-            std::snprintf(line, sizeof(line), "FPS %.0f | AVG %s | 1%% LOW %s | CPU %s | RAM %s | VRAM %s", fps,
-                          avg > 0.0 ? std::to_string(static_cast<int>(avg + 0.5)).c_str() : "--",
-                          low > 0.0f ? std::to_string(static_cast<int>(low + 0.5f)).c_str() : "--",
-                          cpuPercent >= 0 ? (std::to_string(cpuPercent) + "%").c_str() : "--",
-                          ramGb >= 0.0f ? (std::to_string(static_cast<int>(ramGb * 10.0f + 0.5f) / 10) + "." + std::to_string(static_cast<int>(ramGb * 10.0f + 0.5f) % 10) + " GB").c_str() : "--",
-                          vramGb >= 0.0f ? (std::to_string(static_cast<int>(vramGb * 10.0f + 0.5f) / 10) + "." + std::to_string(static_cast<int>(vramGb * 10.0f + 0.5f) % 10) + " GB").c_str() : "--");
-            {
+                        sum += buf[i];
+                    return 1000.0f / (sum / static_cast<float>(worst));
+                };
+                cachedPresLow = showPresentRate ? computeOnePercentLow(presGaps) : 0.0f;
+                cachedLow = computeOnePercentLow(gaps);
+
+                const float headlineFps = showPresentRate ? presFps : fps;
+                const double headlineAvg = showPresentRate ? presAvg : avg;
+                const float headlineLow = showPresentRate ? cachedPresLow : cachedLow;
+                char line[192];
+                std::snprintf(line, sizeof(line), "FPS %.0f | AVG %s | 1%% LOW %s | CPU %s | GPU %s | RAM %s | VRAM %s", headlineFps,
+                              headlineAvg > 0.0 ? std::to_string(static_cast<int>(headlineAvg + 0.5)).c_str() : "--",
+                              headlineLow > 0.0f ? std::to_string(static_cast<int>(headlineLow + 0.5f)).c_str() : "--",
+                              cpuPercent >= 0 ? (std::to_string(cpuPercent) + "%").c_str() : "--",
+                              gpuPercent >= 0 ? (std::to_string(gpuPercent) + "%").c_str() : "--",
+                              ramGb >= 0.0f ? (std::to_string(static_cast<int>(ramGb * 10.0f + 0.5f) / 10) + "." + std::to_string(static_cast<int>(ramGb * 10.0f + 0.5f) % 10) + " GB").c_str() : "--",
+                              vramGb >= 0.0f ? (std::to_string(static_cast<int>(vramGb * 10.0f + 0.5f) / 10) + "." + std::to_string(static_cast<int>(vramGb * 10.0f + 0.5f) % 10) + " GB").c_str() : "--");
                 std::lock_guard<std::mutex> lock(g_ps2StatsTitleMutex);
                 g_ps2StatsTitle = line;
             }
-            // LOCAL PATCH: the performance overlay ([performance] stats_overlay, the launcher's Display tab): four short
-            // lines in the top-left corner of the screen, bright green on a faint see-through backing.
+            const float low = cachedLow;
+            const float presLow = cachedPresLow;
+            // LOCAL PATCH: the performance overlay ([performance] stats_overlay, F2): four short lines top-left.
             static uint64_t s_ovlVersion = 0;
             static bool s_ovlOn = false;
             if (const uint64_t v = ps2x::settings::version(); v != s_ovlVersion)
@@ -5103,17 +5150,21 @@ void main()
                     return std::string(b);
                 };
                 const auto pct = [](int v) { return v >= 0 ? std::to_string(v) + "%" : std::string("--"); };
-                char l1[64], l2[64], l3[64], l4[64];
-                std::snprintf(l1, sizeof(l1), "FPS %.0f   %.1f ms", fps, fps > 0.5f ? 1000.0f / fps : 0.0f);
-                std::snprintf(l2, sizeof(l2), "AVG %s   1%% LOW %s",
-                              avg > 0.0 ? std::to_string(static_cast<int>(avg + 0.5)).c_str() : "--",
-                              low > 0.0f ? std::to_string(static_cast<int>(low + 0.5f)).c_str() : "--");
-                if (fgOn)
+                char l1[80], l2[80], l3[80], l4[80];
+                if (showPresentRate)
                 {
-                    std::snprintf(l1, sizeof(l1), "FPS %.0f   %.1f ms", shownFps, shownMs);
+                    std::snprintf(l1, sizeof(l1), "FPS %.0f   %.1f ms   GAME %.0f", presFps,
+                                  presFps > 0.5f ? 1000.0f / presFps : 0.0f, fps);
                     std::snprintf(l2, sizeof(l2), "AVG %s   1%% LOW %s",
-                                  shownAvg > 0.0 ? std::to_string(static_cast<int>(shownAvg + 0.5)).c_str() : "--",
-                                  shownLow > 0.0f ? std::to_string(static_cast<int>(shownLow + 0.5f)).c_str() : "--");
+                                  presAvg > 0.0 ? std::to_string(static_cast<int>(presAvg + 0.5)).c_str() : "--",
+                                  presLow > 0.0f ? std::to_string(static_cast<int>(presLow + 0.5f)).c_str() : "--");
+                }
+                else
+                {
+                    std::snprintf(l1, sizeof(l1), "FPS %.0f   %.1f ms", fps, fps > 0.5f ? 1000.0f / fps : 0.0f);
+                    std::snprintf(l2, sizeof(l2), "AVG %s   1%% LOW %s",
+                                  avg > 0.0 ? std::to_string(static_cast<int>(avg + 0.5)).c_str() : "--",
+                                  low > 0.0f ? std::to_string(static_cast<int>(low + 0.5f)).c_str() : "--");
                 }
                 std::snprintf(l3, sizeof(l3), "CPU %s   GPU %s", pct(cpuPercent).c_str(), pct(gpuPercent).c_str());
                 std::snprintf(l4, sizeof(l4), "RAM %s   VRAM %s", gb(ramGb).c_str(), gb(vramGb).c_str());
@@ -5422,12 +5473,12 @@ void PS2Runtime::run()
                 s_target = ps2x::settings::get("video", "framegen_target");
             }
             const int monitorHz = GetMonitorRefreshRate(GetCurrentMonitor());
-            int cap = 480;
+            int cap = FpsTargetSetting() == 0u ? 0 : 480;
             if (ps2xEnvOn_PS2X_HOST_FPS60())
                 cap = 60;
             else if (s_fg)
             {
-                if (s_target == "unlimited")
+                if (s_target == "unlimited" || FpsTargetSetting() == 0u)
                     cap = 0;
                 else if (s_target == "monitor" || s_target.empty())
                     cap = monitorHz >= 60 ? monitorHz - 3 : 480;
@@ -5534,6 +5585,9 @@ void PS2Runtime::run()
             const float invH = 1.0f / std::max(1.0f, screenHeight);
             ps2x::metal4::PresentParams mp{};
             mp.rgba = g_m4FramePixels;
+            mp.externalMtlTexture = g_m4ExternalTex;
+            mp.externalMtlSharedEvent = g_m4ExternalEvent;
+            mp.externalSignalValue = g_m4ExternalSignalVal;
             mp.width = g_m4FrameWidth;
             mp.height = g_m4FrameHeight;
             mp.frameFresh = g_m4FrameFresh;
@@ -5714,6 +5768,7 @@ void PS2Runtime::run()
         }
         EndDrawing();
 #endif
+        UpdateStatsTitle(m_eeScheduler ? m_eeScheduler->currentVSyncTick() : 0u);
         // LOCAL PATCH: low latency ([video] low_latency). Wait here until the graphics card has really shown this frame,
         // so the driver never queues finished frames ahead of the screen (usually 1-2 frames, 16-33 ms, of delay): the
         // same idea as NVIDIA Reflex, which does not exist for OpenGL. The game itself runs on other threads, so only

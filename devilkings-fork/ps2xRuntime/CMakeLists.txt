@@ -738,6 +738,7 @@ elseif(APPLE)
         "-framework GameController"
         "-framework CoreHaptics"
         "-framework Security"
+        "-framework IOKit"
     )
 
     add_executable(ShinobiMetal4SmokeTest

@@ -22,6 +22,8 @@ namespace ps2x::framegen
     bool active();
 
 #if defined(__APPLE__) && defined(PS2X_HAVE_METAL4)
+    // Zero-copy Metal frame arrival timestamping (no CPU pixel readback needed).
+    void noteFrameTime(bool isCut = false);
     // Native Metal 4 compute frame-generation state for ps2x::metal4::PresentParams.
     void metal4State(bool &outEnabled, bool &outCut, float &outT);
 #endif

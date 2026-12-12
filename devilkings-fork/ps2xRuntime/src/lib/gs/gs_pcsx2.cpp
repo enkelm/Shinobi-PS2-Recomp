@@ -45,6 +45,7 @@ static inline void ps2xSetEnv(const char *k, const char *v) { _putenv_s(k, v ? v
 #elif defined(__APPLE__)
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <pthread.h>
 static inline void ps2xSetEnv(const char *k, const char *v)
 {
     if (v && v[0])
@@ -69,6 +70,7 @@ static inline void ps2xSetEnv(const char *k, const char *v)
 static bool ps2xEnvOn_PS2X_SPLIT_KICKLOG() { static const bool on = std::getenv("PS2X_SPLIT_KICKLOG") != nullptr; return on; }
 
 bool ps2xResultsScreenActive(); // ps2_estimate_trace.cpp (LOCAL PATCH: results screen depth fix)
+bool ps2xMoviePlaying(uint32_t &width, uint32_t &height); // Kernel/Stubs/MPEG.cpp
 
 bool ps2xSplitHorizontal(); // ps2_coop.cpp: split top / bottom
 bool ps2xSplitZoom();       // ps2_coop.cpp: side by side with narrow views (each picture squeezed 2:1)
@@ -129,6 +131,7 @@ namespace ps2x::pcsx2gs
             int (*submit)(RrvPcsx2GsBridge *, uint32_t, const uint8_t *, uint32_t, char *, uint32_t) = nullptr;
             int (*vsync)(RrvPcsx2GsBridge *, const uint64_t *, uint64_t, uint32_t, char *, uint32_t) = nullptr;
             int (*snapshot)(RrvPcsx2GsBridge *, RrvPcsx2GsBridgeFrame *, char *, uint32_t) = nullptr;
+            int (*snapshotMetal)(RrvPcsx2GsBridge *, RrvPcsx2GsBridgeMetalFrame *, char *, uint32_t) = nullptr;
             int (*snapshotLocalMemory)(RrvPcsx2GsBridge *, uint8_t *, uint32_t, char *, uint32_t) = nullptr;
             int (*restoreLocalMemory)(RrvPcsx2GsBridge *, const uint8_t *, uint32_t, char *, uint32_t) = nullptr; // LOCAL PATCH (save states)
             int (*readLocalMemory)(RrvPcsx2GsBridge *, uint8_t *, uint32_t, uint64_t, uint64_t, uint64_t, char *, uint32_t) = nullptr;
@@ -197,6 +200,7 @@ namespace ps2x::pcsx2gs
             bool stop = false;
             bool workerExited = false;
             bool workerWaiting = false;
+            uint32_t doneWaiters = 0;
             std::thread worker;
             std::atomic<GSRegisters *> regsPtr{nullptr};
 
@@ -221,6 +225,10 @@ namespace ps2x::pcsx2gs
             {
                 std::vector<uint8_t> rgba;
                 uint32_t width = 0, height = 0;
+                void *mtlTexture = nullptr;
+                void *mtlSharedEvent = nullptr;
+                uint64_t signalValue = 0;
+                uint64_t sequence = 0;
             };
             std::deque<ReadyFrame> ready;
             std::vector<std::vector<uint8_t>> readySpare;
@@ -475,6 +483,7 @@ namespace ps2x::pcsx2gs
             api.submit = reinterpret_cast<decltype(api.submit)>(get("rrv_pcsx2_gs_bridge_submit"));
             api.vsync = reinterpret_cast<decltype(api.vsync)>(get("rrv_pcsx2_gs_bridge_vsync"));
             api.snapshot = reinterpret_cast<decltype(api.snapshot)>(get("rrv_pcsx2_gs_bridge_snapshot"));
+            api.snapshotMetal = reinterpret_cast<decltype(api.snapshotMetal)>(get("rrv_pcsx2_gs_bridge_snapshot_metal"));
             api.resetGs = reinterpret_cast<decltype(api.resetGs)>(get("rrv_pcsx2_gs_bridge_reset_gs")); // optional
             api.updateOptions = reinterpret_cast<decltype(api.updateOptions)>(get("rrv_pcsx2_gs_bridge_update_options")); // optional
             api.readLocalMemory = reinterpret_cast<decltype(api.readLocalMemory)>(get("rrv_pcsx2_gs_bridge_read_local_memory"));
@@ -533,6 +542,7 @@ namespace ps2x::pcsx2gs
             api.submit = reinterpret_cast<decltype(api.submit)>(get("rrv_pcsx2_gs_bridge_submit"));
             api.vsync = reinterpret_cast<decltype(api.vsync)>(get("rrv_pcsx2_gs_bridge_vsync"));
             api.snapshot = reinterpret_cast<decltype(api.snapshot)>(get("rrv_pcsx2_gs_bridge_snapshot"));
+            api.snapshotMetal = reinterpret_cast<decltype(api.snapshotMetal)>(get("rrv_pcsx2_gs_bridge_snapshot_metal"));
             api.resetGs = reinterpret_cast<decltype(api.resetGs)>(get("rrv_pcsx2_gs_bridge_reset_gs"));
             api.updateOptions = reinterpret_cast<decltype(api.updateOptions)>(get("rrv_pcsx2_gs_bridge_update_options"));
             api.readLocalMemory = reinterpret_cast<decltype(api.readLocalMemory)>(get("rrv_pcsx2_gs_bridge_read_local_memory"));
@@ -676,7 +686,17 @@ namespace ps2x::pcsx2gs
                 if (!std::getenv("RRV_PCSX2_GS_TEXTURES_DIR"))
                 {
                     std::error_code ec;
-                    const std::filesystem::path dir = std::filesystem::absolute("../textures", ec).lexically_normal();
+                    std::filesystem::path dir = std::filesystem::absolute("../textures", ec).lexically_normal();
+                    if (ec || !std::filesystem::is_directory(dir, ec))
+                    {
+                        std::error_code ec2;
+                        const std::filesystem::path localDir = std::filesystem::absolute("textures", ec2).lexically_normal();
+                        if (!ec2 && std::filesystem::is_directory(localDir, ec2))
+                        {
+                            dir = localDir;
+                            ec.clear();
+                        }
+                    }
                     if (!ec)
                     {
                         // UTF-8, as PCSX2 reads paths (path::string() would throw for a folder name outside the PC's
@@ -829,10 +849,46 @@ namespace ps2x::pcsx2gs
 
         // ---- jobs, run with the bridge mutex held (on the worker thread, or inline when it is off) ----
 
+        void notePaletteUploads(uint32_t pathId, const uint8_t *data, uint32_t sizeBytes);
+
         void runSubmit(State &s, Job &job)
         {
-            const uint8_t *data = job.data.data();
+            uint8_t *mutableData = job.data.data();
             const uint32_t sizeBytes = job.bytes;
+            // Moved from gifTransfer() onto the GS worker thread (outside qMutex) so VIF1+VU1 never stalls scanning 100 MB/s.
+            if (job.pathId != 1u)
+                notePaletteUploads(job.pathId, mutableData, sizeBytes);
+            if (s.fullFrameScale >= 2)
+            {
+                static const std::pair<uint32_t, uint32_t> s_ofy = []() -> std::pair<uint32_t, uint32_t>
+                {
+                    const char *v = std::getenv("PS2X_PCSX2_FIELD_OFY");
+                    if (v && v[0] == '0' && v[1] == '\0')
+                        return {0u, 0u};
+                    unsigned odd = 0x7888u, even = 0x7880u;
+                    if (v)
+                        std::sscanf(v, "%x:%x", &odd, &even);
+                    return {odd, even};
+                }();
+                if (s_ofy.first != 0u)
+                {
+                    for (uint32_t offset = 0; offset + 16u <= sizeBytes; offset += 16u)
+                    {
+                        uint64_t lo = 0u, hi = 0u;
+                        std::memcpy(&lo, mutableData + offset, 8u);
+                        std::memcpy(&hi, mutableData + offset + 8u, 8u);
+                        const uint64_t reg = hi & 0xFFu;
+                        if ((reg != 0x18u && reg != 0x19u) || (hi >> 8u) != 0u || ((lo >> 32u) & 0xFFFFu) != s_ofy.first)
+                            continue;
+                        lo = (lo & ~(0xFFFFull << 32u)) | (static_cast<uint64_t>(s_ofy.second) << 32u);
+                        std::memcpy(mutableData + offset, &lo, 8u);
+                        ++s.ofyRewrites;
+                    }
+                }
+            }
+            resultsDepthFix(mutableData, sizeBytes, false);
+
+            const uint8_t *data = mutableData;
             // PCSX2's GIF parser reads packed registers with aligned 16-byte loads: a misaligned packet faults inside it.
             // (The job buffers come from operator new, 16-byte aligned on x64; this is the safety net.)
             if ((reinterpret_cast<uintptr_t>(data) & 15u) != 0u)
@@ -887,6 +943,65 @@ namespace ps2x::pcsx2gs
                 s.sinceSplit = 0u;
             else if (s.sinceSplit < 1000u && ++s.sinceSplit <= 4u)
                 return;
+
+#if defined(__APPLE__)
+            // LOCAL PATCH (macOS Metal zero-copy): transfer merged GS frame directly via shared MTLTexture + MTLSharedEvent
+            // on the same Apple Silicon MTLDevice with zero GPU wait and zero 18 MB CPU readback/copies.
+            // Falls back to CPU snapshot only when CPU pixels are genuinely needed (split-screen, FMV subtitle scan, dumps).
+            static const bool s_zeroCopyAllowed = []() {
+                const char *e = std::getenv("PS2X_PCSX2_ZERO_COPY");
+                if (e && e[0] == '0')
+                    return false;
+                if (std::getenv("PS2X_PICTURE_DUMP") || std::getenv("PS2X_PCSX2_DUMP") ||
+                    std::getenv("PS2X_FRAME_LOG") || std::getenv("PS2X_HAPTIC_VIDEO"))
+                    return false;
+                return true;
+            }();
+            uint32_t movieW = 0u, movieH = 0u;
+            const bool needCpuPixels = (job.split != 0u) || (s.layoutFadeLeft > 0) || ::ps2xMoviePlaying(movieW, movieH);
+            if (s_zeroCopyAllowed && !needCpuPixels && s.api.snapshotMetal)
+            {
+                RrvPcsx2GsBridgeMetalFrame mframe{};
+                mframe.struct_size = sizeof(mframe);
+                error[0] = '\0';
+                const uint64_t snapStart = nowNs();
+                const int ok = guardedCall(s.api.snapshotMetal, s.bridge, &mframe, static_cast<char *>(error),
+                                           static_cast<uint32_t>(sizeof(error)));
+                s.snapNs += nowNs() - snapStart;
+                if (ok == 1 && mframe.mtl_texture && mframe.width > 0u && mframe.height > 0u)
+                {
+                    s.failStreak = 0u;
+                    {
+                        std::lock_guard<std::mutex> frameLock(s.frameMutex);
+                        State::ReadyFrame ready;
+                        ready.width = mframe.width;
+                        ready.height = mframe.height;
+                        ready.mtlTexture = mframe.mtl_texture;
+                        ready.mtlSharedEvent = mframe.mtl_shared_event;
+                        ready.signalValue = mframe.signal_value;
+                        ready.sequence = mframe.sequence;
+                        s.ready.push_back(std::move(ready));
+                        s.framesProduced.fetch_add(1u, std::memory_order_relaxed);
+                        while (s.ready.size() > frameQueueMax())
+                        {
+                            if (!s.ready.front().rgba.empty())
+                                s.readySpare.push_back(std::move(s.ready.front().rgba));
+                            s.ready.pop_front();
+                            s.framesDropped.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                    if (++s.frames <= 3u || (logging() && (s.frames % 300u) == 0u))
+                    {
+                        const double fCount = static_cast<double>(std::max<uint64_t>(s.vsyncs, 1u));
+                        std::fprintf(stderr, "[pcsx2gs] zero-copy Metal frame %llu: %ux%u (bridge avg: submit %.3f ms, vsync %.3f ms, blit %.3f ms)\n",
+                                     static_cast<unsigned long long>(s.frames), mframe.width, mframe.height,
+                                     s.submitNs / 1e6 / fCount, s.vsyncNs / 1e6 / fCount, s.snapNs / 1e6 / fCount);
+                    }
+                    return;
+                }
+            }
+#endif
+
             RrvPcsx2GsBridgeFrame frame{};
             frame.struct_size = sizeof(frame);
             error[0] = '\0';
@@ -1273,7 +1388,10 @@ namespace ps2x::pcsx2gs
         {
 #ifdef _WIN32
             SetThreadDescription(GetCurrentThread(), L"PCSX2 GS");
+#elif defined(__APPLE__)
+            pthread_setname_np("PCSX2 GS");
 #endif
+            ps2x::sysstats::raiseCurrentThreadPriority("PCSX2 GS");
             ps2x::sysstats::startProfilerForCurrentThread("PCSX2 GS");
             State &s = state();
             {
@@ -1309,7 +1427,8 @@ namespace ps2x::pcsx2gs
                     ++s.vsyncsDone;
                 ++s.done;
                 recycleLocked(s, job);
-                s.doneCv.notify_all();
+                if (s.doneWaiters > 0u || job.kind == Job::Vsync)
+                    s.doneCv.notify_all();
             }
             s.workerExited = true;
             s.doneCv.notify_all();
@@ -1370,7 +1489,9 @@ namespace ps2x::pcsx2gs
             {
                 ++s.stalls;
                 const uint64_t waitStart = nowNs();
+                ++s.doneWaiters;
                 s.doneCv.wait(q, [&] { return !full(); });
+                --s.doneWaiters;
                 s.stallNs += nowNs() - waitStart;
             }
             if (s.workerExited)
@@ -1390,7 +1511,9 @@ namespace ps2x::pcsx2gs
         {
             std::unique_lock<std::mutex> q(s.qMutex);
             const uint64_t target = s.pushed;
+            ++s.doneWaiters;
             s.doneCv.wait(q, [&] { return s.done >= target || s.workerExited; });
+            --s.doneWaiters;
         }
     }
 
@@ -1541,9 +1664,23 @@ namespace ps2x::pcsx2gs
         s.bytesByPath[pathId] += sizeBytes;
         g_bytesSubmitted.fetch_add(sizeBytes, std::memory_order_relaxed);
         recordStream(pathId, data, sizeBytes);
-        notePaletteUploads(pathId, data, sizeBytes);
         if (sizeBytes >= 4096u)
             ++s.bigPackets;
+        // Coalesce consecutive same-path Submit packets into the tail job (up to 256 KB) to slash queue/mutex/bridge
+        // overhead from ~51,000 submits/s down to ~1,000 batched submits/s while preserving strict cross-path order.
+        constexpr uint32_t kMaxCoalesceBytes = 262144u;
+        if (s.threaded && !s.jobs.empty() && s.jobs.back().kind == Job::Submit &&
+            s.jobs.back().pathId == pathId && s.jobs.back().bytes + sizeBytes <= kMaxCoalesceBytes &&
+            s.queuedBytes + sizeBytes <= kMaxQueuedBytes)
+        {
+            Job &tail = s.jobs.back();
+            const size_t oldSz = tail.data.size();
+            tail.data.resize(oldSz + sizeBytes);
+            std::memcpy(tail.data.data() + oldSz, data, sizeBytes);
+            tail.bytes += sizeBytes;
+            s.queuedBytes += sizeBytes;
+            return;
+        }
         // The packet is copied: the source is guest memory (or a caller's buffer) that changes once this returns.
         Job job;
         job.kind = Job::Submit;
@@ -1555,41 +1692,6 @@ namespace ps2x::pcsx2gs
             s.spare.pop_back();
         }
         job.data.assign(data, data + sizeBytes);
-        // LOCAL PATCH (progressive mode): Shinobi draws its two fields with XYOFFSET OFY 0x7880 / 0x7888, half a line
-        // apart. The bridge's full-frame mode only puts the odd field back on the even field's grid for Ridge Racer V's
-        // values (0x7908 -> 0x7900), so here every field bobbed by a line at 2x: the whole picture shook. A+D writes of
-        // XYOFFSET_1/2 with the odd OFY are rewritten to the even one. PS2X_PCSX2_FIELD_OFY=<odd>:<even> (hex) sets the
-        // pair, 0 turns it off. Only an A+D qword (register 0x18/0x19 in a clean descriptor) with exactly that OFY matches.
-        if (s.fullFrameScale >= 2)
-        {
-            static const std::pair<uint32_t, uint32_t> s_ofy = []() -> std::pair<uint32_t, uint32_t>
-            {
-                const char *v = std::getenv("PS2X_PCSX2_FIELD_OFY");
-                if (v && v[0] == '0' && v[1] == '\0')
-                    return {0u, 0u};
-                unsigned odd = 0x7888u, even = 0x7880u;
-                if (v)
-                    std::sscanf(v, "%x:%x", &odd, &even);
-                return {odd, even};
-            }();
-            if (s_ofy.first != 0u)
-            {
-                uint8_t *packet = job.data.data();
-                for (uint32_t offset = 0; offset + 16u <= sizeBytes; offset += 16u)
-                {
-                    uint64_t lo = 0u, hi = 0u;
-                    std::memcpy(&lo, packet + offset, 8u);
-                    std::memcpy(&hi, packet + offset + 8u, 8u);
-                    const uint64_t reg = hi & 0xFFu;
-                    if ((reg != 0x18u && reg != 0x19u) || (hi >> 8u) != 0u || ((lo >> 32u) & 0xFFFFu) != s_ofy.first)
-                        continue;
-                    lo = (lo & ~(0xFFFFull << 32u)) | (static_cast<uint64_t>(s_ofy.second) << 32u);
-                    std::memcpy(packet + offset, &lo, 8u);
-                    ++s.ofyRewrites;
-                }
-            }
-        }
-        resultsDepthFix(job.data.data(), sizeBytes, false); // LOCAL PATCH (results screen), see resultsDepthFix
         pushLocked(s, q, std::move(job));
     }
 
@@ -1681,8 +1783,14 @@ namespace ps2x::pcsx2gs
                 const char *e = std::getenv("PS2X_PCSX2_FRAME_WAIT_US");
                 return e ? std::max(0L, std::atol(e)) : 4000L;
             }();
+            static const bool s_unlocked = []
+            {
+                const char *e = std::getenv("PS2X_FPS_TARGET");
+                return e && std::strcmp(e, "unlocked") == 0;
+            }();
+            const bool noWait = s_unlocked || ps2x::settings::getBool("video", "frame_generation");
             std::unique_lock<std::mutex> q(s.qMutex);
-            if (s.threaded && s_waitUs > 0)
+            if (s.threaded && s_waitUs > 0 && !noWait)
             {
                 const uint64_t target = s.vsyncsPushed;
                 if (s.vsyncsDone < target)
@@ -1698,9 +1806,9 @@ namespace ps2x::pcsx2gs
             return e && (std::strcmp(e, "30") == 0 || std::strcmp(e, "50") == 0);
         }();
         std::lock_guard<std::mutex> lock(s.frameMutex);
-        if (s.ready.empty())
+        if (s.ready.empty() || s.ready.front().mtlTexture != nullptr)
             return false;
-        while (s_newest && s.ready.size() > 1u)
+        while (s_newest && s.ready.size() > 1u && s.ready.front().mtlTexture == nullptr)
         {
             s.readySpare.push_back(std::move(s.ready.front().rgba));
             s.ready.pop_front();
@@ -1714,6 +1822,57 @@ namespace ps2x::pcsx2gs
             s.readySpare.push_back(std::move(next.rgba));
         s.ready.pop_front();
         field = false; // PCSX2 returns the composed frame (its own deinterlacing), nothing for the caller to weave
+        return true;
+    }
+
+    bool takeMetalFrame(void *&mtlTexture, void *&mtlSharedEvent, uint64_t &signalValue, uint32_t &width,
+                        uint32_t &height, uint64_t &sequence)
+    {
+        if (g_started.load(std::memory_order_acquire) != 1)
+            return false;
+        State &s = state();
+        {
+            static const long s_waitUs = []
+            {
+                const char *e = std::getenv("PS2X_PCSX2_FRAME_WAIT_US");
+                return e ? std::max(0L, std::atol(e)) : 2000L;
+            }();
+            static const bool s_unlocked = []
+            {
+                const char *e = std::getenv("PS2X_FPS_TARGET");
+                return e && std::strcmp(e, "unlocked") == 0;
+            }();
+            const bool noWait = s_unlocked || ps2x::settings::getBool("video", "frame_generation");
+            std::unique_lock<std::mutex> q(s.qMutex);
+            if (s.threaded && s_waitUs > 0 && !noWait)
+            {
+                const uint64_t target = s.vsyncsPushed;
+                if (s.vsyncsDone < target)
+                    s.doneCv.wait_for(q, std::chrono::microseconds(s_waitUs),
+                                      [&] { return s.vsyncsDone >= target || s.workerExited; });
+            }
+        }
+        static const bool s_newest = []()
+        {
+            const char *e = std::getenv("PS2X_FPS_TARGET");
+            return e && (std::strcmp(e, "30") == 0 || std::strcmp(e, "50") == 0);
+        }();
+        std::lock_guard<std::mutex> lock(s.frameMutex);
+        if (s.ready.empty() || s.ready.front().mtlTexture == nullptr)
+            return false;
+        while (s_newest && s.ready.size() > 1u && s.ready.front().mtlTexture != nullptr)
+        {
+            s.ready.pop_front();
+            s.framesSkipped.fetch_add(1u, std::memory_order_relaxed);
+        }
+        State::ReadyFrame &next = s.ready.front();
+        mtlTexture = next.mtlTexture;
+        mtlSharedEvent = next.mtlSharedEvent;
+        signalValue = next.signalValue;
+        width = next.width;
+        height = next.height;
+        sequence = next.sequence;
+        s.ready.pop_front();
         return true;
     }
 

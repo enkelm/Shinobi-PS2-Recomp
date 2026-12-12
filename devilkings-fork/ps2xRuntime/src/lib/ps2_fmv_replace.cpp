@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace ps2x::fmv
 {
@@ -73,23 +74,30 @@ namespace ps2x::fmv
         {
             const char *env = std::getenv("PS2X_HD_MOVIES_DIR");
             std::error_code ec;
-            const std::filesystem::path dir = env && *env ? std::filesystem::path(env) : std::filesystem::path("../movies");
-            if (!std::filesystem::is_directory(dir, ec))
-                return std::string();
-            for (const char *ext : {".mp4", ".m4v", ".mkv", ".mov", ".wmv"})
+            std::vector<std::filesystem::path> dirs;
+            if (env && *env)
+                dirs.emplace_back(env);
+            dirs.emplace_back("../movies");
+            dirs.emplace_back("movies");
+            for (const auto &dir : dirs)
             {
-                const std::filesystem::path p = dir / (name + ext);
-                if (std::filesystem::exists(p, ec))
-                    return p.string();
-            }
-            // any case: EV01_00_00.mp4, ev01_00_00.MP4 ...
-            for (const auto &entry : std::filesystem::directory_iterator(dir, ec))
-            {
-                std::string stem = entry.path().stem().string();
-                for (char &c : stem)
-                    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-                if (stem == name && entry.is_regular_file(ec))
-                    return entry.path().string();
+                if (!std::filesystem::is_directory(dir, ec))
+                    continue;
+                for (const char *ext : {".mp4", ".m4v", ".mkv", ".mov", ".wmv"})
+                {
+                    const std::filesystem::path p = dir / (name + ext);
+                    if (std::filesystem::exists(p, ec))
+                        return p.string();
+                }
+                // any case: EV01_00_00.mp4, ev01_00_00.MP4 ...
+                for (const auto &entry : std::filesystem::directory_iterator(dir, ec))
+                {
+                    std::string stem = entry.path().stem().string();
+                    for (char &c : stem)
+                        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                    if (stem == name && entry.is_regular_file(ec))
+                        return entry.path().string();
+                }
             }
             return std::string();
         }

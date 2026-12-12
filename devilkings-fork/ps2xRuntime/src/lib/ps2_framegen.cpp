@@ -97,6 +97,29 @@ namespace ps2x::framegen
         }
     }
 
+    void noteFrameTime(bool isCut)
+    {
+        auto &s = m4st();
+        const double now = GetTime();
+        const double gap = s.hasB ? (now - s.timeB) : 1.0;
+        s.cut = isCut || gap > 0.08 || gap < 0.002;
+        if (s.cut)
+        {
+            s.hasA = false;
+            s.hasB = true;
+            s.timeB = now;
+            s.pairUsable = false;
+        }
+        else
+        {
+            s.timeA = s.timeB;
+            s.timeB = now;
+            s.hasA = s.hasB;
+            s.hasB = true;
+            s.pairUsable = s.hasA && s.hasB && (s.timeB - s.timeA) > 0.004 && (s.timeB - s.timeA) < 0.06;
+        }
+    }
+
     Texture2D present(const Texture2D &frame, uint32_t width, uint32_t height)
     {
         (void)width;
@@ -107,8 +130,12 @@ namespace ps2x::framegen
     void metal4State(bool &outEnabled, bool &outCut, float &outT)
     {
         auto &s = m4st();
-        const bool want = ps2x::settings::getBool("video", "frame_generation") &&
-                          GetMonitorRefreshRate(GetCurrentMonitor()) >= 90;
+        static const bool s_force = [] { const char *e = std::getenv("PS2X_FRAMEGEN_FORCE"); return e && e[0] == '1'; }();
+        static const bool s_unlocked = [] { const char *e = std::getenv("PS2X_FPS_TARGET"); return e && std::strcmp(e, "unlocked") == 0; }();
+        const bool fgEnabled = ps2x::settings::getBool("video", "frame_generation");
+        const std::string fgTarget = ps2x::settings::get("video", "framegen_target");
+        const bool want = fgEnabled && (GetMonitorRefreshRate(GetCurrentMonitor()) >= 90 || s_force || s_unlocked ||
+                                        fgTarget == "unlimited" || std::atoi(fgTarget.c_str()) >= 90);
         outEnabled = want;
         outCut = s.cut;
         outT = 1.0f;

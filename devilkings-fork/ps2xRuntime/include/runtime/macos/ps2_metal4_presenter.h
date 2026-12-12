@@ -10,11 +10,16 @@ namespace ps2x::metal4
 {
     struct PresentParams
     {
-        // Source RGBA8 frame (width x height, tightly packed)
+        // Source RGBA8 frame (width x height, tightly packed) — used when externalMtlTexture is null
         const uint8_t *rgba = nullptr;
         uint32_t width = 0;
         uint32_t height = 0;
         bool frameFresh = false;
+
+        // Zero-copy Metal texture from PCSX2 Metal GS bridge (same MTLDevice, zero CPU readback)
+        void *externalMtlTexture = nullptr;      // borrowed id<MTLTexture>
+        void *externalMtlSharedEvent = nullptr;  // borrowed id<MTLSharedEvent>
+        uint64_t externalSignalValue = 0;        // GPU fence value to wait before sampling
 
         // Optional HD movie replacement RGBA8 frame
         const uint8_t *hdMovieRgba = nullptr;
@@ -33,11 +38,13 @@ namespace ps2x::metal4
         float subSrcX = 0.0f, subSrcY = 0.0f, subSrcW = 0.0f, subSrcH = 0.0f;
         float subDstX = 0.0f, subDstY = 0.0f, subDstW = 0.0f, subDstH = 0.0f;
 
-        // Optional 2D Retina HUD overlay (premultiplied RGBA8, full viewport)
+        // Optional 2D Retina HUD overlay (premultiplied RGBA8, tight bounding rect)
         const uint8_t *overlayRgba = nullptr;
         uint32_t overlayWidth = 0;
         uint32_t overlayHeight = 0;
+        float overlayDstX = 0.0f, overlayDstY = 0.0f, overlayDstW = 1.0f, overlayDstH = 1.0f;
         bool overlayVisible = false;
+        bool overlayFresh = true;
 
         // Filter & presentation controls
         int filterMode = 0;   // 0 = plain/smooth, 1 = scanlines, 2 = CRT

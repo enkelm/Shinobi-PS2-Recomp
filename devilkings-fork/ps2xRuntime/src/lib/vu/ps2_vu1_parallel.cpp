@@ -79,6 +79,8 @@ namespace
     {
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
         _mm_pause();
+#elif defined(__aarch64__)
+        __asm__ volatile("yield");
 #endif
     }
 }

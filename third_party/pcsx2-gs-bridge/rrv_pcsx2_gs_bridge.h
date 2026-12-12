@@ -398,8 +398,22 @@ typedef void (*RrvPcsx2GsBridgeOverlayFrame)(void* context, const RrvPcsx2GsBrid
 RRV_PCSX2_GS_BRIDGE_API void rrv_pcsx2_gs_bridge_set_overlay(
     RrvPcsx2GsBridgeOverlayFrame frame, void* context);
 
+typedef struct RrvPcsx2GsBridgeMetalFrame {
+    uint32_t struct_size;
+    uint32_t width;
+    uint32_t height;
+    uint64_t sequence;
+    void* mtl_texture;      // borrowed id<MTLTexture> from bridge private ring (same MTLDevice)
+    void* mtl_shared_event; // borrowed id<MTLSharedEvent> signaled when GPU blit completes
+    uint64_t signal_value;  // wait on mtl_shared_event for this value before sampling mtl_texture
+} RrvPcsx2GsBridgeMetalFrame;
+
 RRV_PCSX2_GS_BRIDGE_API int rrv_pcsx2_gs_bridge_snapshot(
     RrvPcsx2GsBridge* bridge, RrvPcsx2GsBridgeFrame* frame,
+    char* error, uint32_t error_capacity);
+
+RRV_PCSX2_GS_BRIDGE_API int rrv_pcsx2_gs_bridge_snapshot_metal(
+    RrvPcsx2GsBridge* bridge, RrvPcsx2GsBridgeMetalFrame* frame,
     char* error, uint32_t error_capacity);
 
 RRV_PCSX2_GS_BRIDGE_API int rrv_pcsx2_gs_bridge_capture(

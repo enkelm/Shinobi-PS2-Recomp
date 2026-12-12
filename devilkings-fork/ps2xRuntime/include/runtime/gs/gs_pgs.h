@@ -41,6 +41,11 @@ namespace ps2x::pgs
     // The newest scanout copied back, RGBA8; false when none arrived since the last call. In
     // field mode (SMODE2 INT and FFMD) it is the field as drawn, for the caller to weave.
     bool takeFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, bool &field);
+#if defined(__APPLE__) && defined(PS2X_HAVE_METAL4)
+    // Zero-copy Metal texture handoff from PCSX2 Metal GS bridge (same MTLDevice, zero CPU readback).
+    bool takeMetalFrame(void *&mtlTexture, void *&mtlSharedEvent, uint64_t &signalValue, uint32_t &width,
+                        uint32_t &height, uint64_t &sequence);
+#endif
     // PCSX2 backend: pictures finished ever, thrown away because the window queue was full, and waiting now.
     void frameStats(uint64_t &produced, uint64_t &dropped, uint64_t &waiting);
     // Waits for every queued draw and copies GS local memory (sizeBytes from address 0) to dst.

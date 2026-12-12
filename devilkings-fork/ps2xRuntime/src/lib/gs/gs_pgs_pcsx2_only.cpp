@@ -11,6 +11,8 @@ namespace ps2x::pcsx2gs
     void gifTransfer(uint32_t path, const uint8_t *data, uint32_t sizeBytes);
     void vsync();
     bool takeFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, bool &field);
+    bool takeMetalFrame(void *&mtlTexture, void *&mtlSharedEvent, uint64_t &signalValue, uint32_t &width,
+                        uint32_t &height, uint64_t &sequence);
     void frameStats(uint64_t &produced, uint64_t &dropped, uint64_t &waiting);
     bool readVram(uint8_t *dst, uint32_t sizeBytes);
     bool readLocalToHost(uint8_t *dst, uint32_t byteCount, uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg);
@@ -36,6 +38,12 @@ namespace ps2x::pgs
     bool takeFrame(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height, bool &field)
     {
         return ps2x::pcsx2gs::wanted() && ps2x::pcsx2gs::takeFrame(rgba, width, height, field);
+    }
+    bool takeMetalFrame(void *&mtlTexture, void *&mtlSharedEvent, uint64_t &signalValue, uint32_t &width,
+                        uint32_t &height, uint64_t &sequence)
+    {
+        return ps2x::pcsx2gs::wanted() &&
+               ps2x::pcsx2gs::takeMetalFrame(mtlTexture, mtlSharedEvent, signalValue, width, height, sequence);
     }
     void frameStats(uint64_t &produced, uint64_t &dropped, uint64_t &waiting)
     {

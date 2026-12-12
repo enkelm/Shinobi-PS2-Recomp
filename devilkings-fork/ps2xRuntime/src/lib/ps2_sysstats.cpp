@@ -902,29 +902,173 @@ namespace ps2x::sysstats
 #elif defined(__APPLE__)
 #include <dlfcn.h>
 #include <mach/mach.h>
+#include <mach/thread_info.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <sys/resource.h>
+#include <thread>
+#include <unistd.h>
 
 namespace ps2x::macos
 {
     double metalRecommendedMaxWorkingSetBytes();
     double metalCurrentAllocatedBytes();
+    double metalGpuUtilizationPercent();
+}
+
+namespace
+{
+    double timevalToSec(const struct timeval &tv)
+    {
+        return static_cast<double>(tv.tv_sec) + static_cast<double>(tv.tv_usec) * 1e-6;
+    }
+
+    double timeValueToSec(const time_value_t &tv)
+    {
+        return static_cast<double>(tv.seconds) + static_cast<double>(tv.microseconds) * 1e-6;
+    }
+
+    // Enumerate live Mach threads and report the top 3 busiest threads (% of one core) since the last sample.
+    std::string macTopThreads(double wallSec)
+    {
+        static std::unordered_map<uint64_t, double> s_lastThreadCpu;
+        std::unordered_map<uint64_t, double> nextThreadCpu;
+        std::vector<std::pair<double, std::string>> busy;
+
+        thread_act_array_t threads = nullptr;
+        mach_msg_type_number_t count = 0;
+        if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS || !threads)
+            return std::string();
+
+        for (mach_msg_type_number_t i = 0; i < count; ++i)
+        {
+            thread_identifier_info_data_t idInfo{};
+            mach_msg_type_number_t idCount = THREAD_IDENTIFIER_INFO_COUNT;
+            uint64_t tid = static_cast<uint64_t>(threads[i]);
+            if (thread_info(threads[i], THREAD_IDENTIFIER_INFO, reinterpret_cast<thread_info_t>(&idInfo), &idCount) == KERN_SUCCESS)
+                tid = idInfo.thread_id;
+
+            thread_basic_info_data_t basic{};
+            mach_msg_type_number_t basicCount = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(threads[i], THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&basic), &basicCount) == KERN_SUCCESS)
+            {
+                const double cpuSec = timeValueToSec(basic.user_time) + timeValueToSec(basic.system_time);
+                nextThreadCpu[tid] = cpuSec;
+                auto it = s_lastThreadCpu.find(tid);
+                if (it != s_lastThreadCpu.end() && wallSec > 0.05 && cpuSec >= it->second)
+                {
+                    const double pct = 100.0 * (cpuSec - it->second) / wallSec;
+                    if (pct >= 8.0)
+                    {
+                        std::string name;
+                        thread_extended_info_data_t ext{};
+                        mach_msg_type_number_t extCount = THREAD_EXTENDED_INFO_COUNT;
+                        if (thread_info(threads[i], THREAD_EXTENDED_INFO, reinterpret_cast<thread_info_t>(&ext), &extCount) == KERN_SUCCESS &&
+                            ext.pth_name[0] != '\0')
+                        {
+                            name = ext.pth_name;
+                        }
+                        else
+                        {
+                            name = "t" + std::to_string(tid & 0xFFFFu);
+                        }
+                        busy.push_back({pct, std::move(name)});
+                    }
+                }
+            }
+            mach_port_deallocate(mach_task_self(), threads[i]);
+        }
+        vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads),
+                      static_cast<vm_size_t>(count) * sizeof(thread_act_t));
+        s_lastThreadCpu.swap(nextThreadCpu);
+
+        std::sort(busy.rbegin(), busy.rend());
+        std::string text;
+        for (size_t i = 0; i < busy.size() && i < 3u; ++i)
+        {
+            char one[80];
+            std::snprintf(one, sizeof(one), "%s%s %.0f%%", i ? ", " : "", busy[i].second.c_str(), busy[i].first);
+            text += one;
+        }
+        return text;
+    }
+
+    std::string computeMacSummary()
+    {
+        static double s_lastCpuSec = -1.0;
+        static std::chrono::steady_clock::time_point s_lastWall{};
+        static double s_cpuPercent = 0.0;
+        static const double s_cpus = []() {
+            const long n = sysconf(_SC_NPROCESSORS_ONLN);
+            return static_cast<double>(n > 0 ? n : 1);
+        }();
+
+        const auto now = std::chrono::steady_clock::now();
+        double wallSec = 0.0;
+        if (s_lastWall.time_since_epoch().count() != 0)
+            wallSec = std::chrono::duration<double>(now - s_lastWall).count();
+        s_lastWall = now;
+
+        struct rusage ru{};
+        if (getrusage(RUSAGE_SELF, &ru) == 0)
+        {
+            const double cpuSec = timevalToSec(ru.ru_utime) + timevalToSec(ru.ru_stime);
+            if (s_lastCpuSec >= 0.0 && wallSec > 0.05 && cpuSec >= s_lastCpuSec)
+                s_cpuPercent = std::clamp(100.0 * (cpuSec - s_lastCpuSec) / (wallSec * s_cpus), 0.0, 100.0);
+            s_lastCpuSec = cpuSec;
+        }
+
+        task_vm_info_data_t vm{};
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+        double ramGb = 0.0;
+        if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &count) == KERN_SUCCESS)
+            ramGb = static_cast<double>(vm.phys_footprint) / (1024.0 * 1024.0 * 1024.0);
+
+        const double vramGb = ps2x::macos::metalCurrentAllocatedBytes() / (1024.0 * 1024.0 * 1024.0);
+        const double gpuPct = ps2x::macos::metalGpuUtilizationPercent();
+        const std::string threads = macTopThreads(wallSec);
+
+        char buf[256];
+        if (gpuPct >= 0.0)
+            std::snprintf(buf, sizeof(buf), "CPU %.0f%% | GPU %.0f%% | RAM %.2f GB | VRAM %.2f GB",
+                          s_cpuPercent, gpuPct, ramGb, vramGb);
+        else
+            std::snprintf(buf, sizeof(buf), "CPU %.0f%% | RAM %.2f GB | VRAM %.2f GB",
+                          s_cpuPercent, ramGb, vramGb);
+
+        std::string result(buf);
+        if (!threads.empty())
+            result += " | " + threads;
+        return result;
+    }
 }
 
 namespace ps2x::sysstats
 {
     std::string summary()
     {
-        task_vm_info_data_t vm{};
-        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-        double ramGb = 0.0;
-        if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &count) == KERN_SUCCESS)
-            ramGb = static_cast<double>(vm.phys_footprint) / (1024.0 * 1024.0 * 1024.0);
-        const double vramGb = ps2x::macos::metalCurrentAllocatedBytes() / (1024.0 * 1024.0 * 1024.0);
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), "RAM %.2f GB | Metal %.2f GB", ramGb, vramGb);
-        return std::string(buf);
+        static std::mutex s_mutex;
+        static std::string s_text;
+        static std::once_flag s_once;
+        std::call_once(s_once, []() {
+            // Prime baseline immediately so the first overlay frame shows RAM/VRAM right away, then refresh on a 1 Hz thread.
+            {
+                std::lock_guard<std::mutex> lock(s_mutex);
+                s_text = computeMacSummary();
+            }
+            std::thread([]() {
+                pthread_setname_np("Stats");
+                for (;;)
+                {
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                    std::string line = computeMacSummary();
+                    std::lock_guard<std::mutex> lock(s_mutex);
+                    s_text = std::move(line);
+                }
+            }).detach();
+        });
+        std::lock_guard<std::mutex> lock(s_mutex);
+        return s_text;
     }
     void startProfiler(const char *, unsigned long) {}
     void startProfilerForCurrentThread(const char *) {}

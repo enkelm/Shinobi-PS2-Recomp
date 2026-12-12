@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -189,13 +190,47 @@ namespace
         };
         std::array<PadSnapshot, kMaxGamepads> pads{};
 
-        // 2D Retina HUD overlay (CoreGraphics + CoreText, premultiplied RGBA8)
+        // 2D Retina HUD overlay (CoreGraphics + CoreText, premultiplied RGBA8, command-cached so unchanged frames
+        // cost zero CPU rasterization and zero GPU upload bandwidth).
+        struct HudCmd
+        {
+            uint8_t kind = 0; // 0 = rect, 1 = rounded rect, 2 = text
+            float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+            float param = 0.0f; // roundness or fontSize
+            uint8_t r = 0, g = 0, b = 0, a = 0;
+            std::string text;
+
+            bool operator==(const HudCmd &o) const
+            {
+                return kind == o.kind && x == o.x && y == o.y && w == o.w && h == o.h &&
+                       param == o.param && r == o.r && g == o.g && b == o.b && a == o.a && text == o.text;
+            }
+        };
+
         std::vector<uint8_t> hudPixels;
         uint32_t hudW = 0;
         uint32_t hudH = 0;
+        float hudOriginX = 0.0f;
+        float hudOriginY = 0.0f;
         CGContextRef hudCtx = nullptr;
-        bool hudDirty = false;
-        bool hudClearedThisFrame = false;
+        CGColorSpaceRef hudColorSpace = nullptr;
+        std::unordered_map<int, CTFontRef> hudFontCache;
+        std::vector<HudCmd> hudCmds;
+        std::vector<HudCmd> hudLastCmds;
+        uint32_t hudLastWinW = 0;
+        uint32_t hudLastWinH = 0;
+        bool hudHasUploadedTexture = false;
+
+        CTFontRef cachedHudFont(float fontSize)
+        {
+            const int key = std::max(8, static_cast<int>(std::lround(fontSize * 0.85f * 2.0f)));
+            auto it = hudFontCache.find(key);
+            if (it != hudFontCache.end())
+                return it->second;
+            CTFontRef f = CTFontCreateWithName(CFSTR("Menlo-Bold"), static_cast<CGFloat>(key) * 0.5, nullptr);
+            hudFontCache.emplace(key, f);
+            return f;
+        }
 
         void initClock()
         {
@@ -221,39 +256,148 @@ namespace
                 CGContextRelease(hudCtx);
                 hudCtx = nullptr;
             }
+            if (hudColorSpace)
+            {
+                CGColorSpaceRelease(hudColorSpace);
+                hudColorSpace = nullptr;
+            }
+            for (auto &kv : hudFontCache)
+            {
+                if (kv.second)
+                    CFRelease(kv.second);
+            }
+            hudFontCache.clear();
             hudPixels.clear();
-            hudW = hudH = 0;
+            hudLastCmds.clear();
+            hudW = hudH = hudLastWinW = hudLastWinH = 0;
+            hudOriginX = hudOriginY = 0.0f;
+            hudHasUploadedTexture = false;
         }
 
-        CGContextRef ensureHudContextForDraw()
+        bool rasterizeHudIfChanged(bool &outFresh)
         {
-            const uint32_t w = static_cast<uint32_t>(std::max(1, width));
-            const uint32_t h = static_cast<uint32_t>(std::max(1, height));
+            outFresh = false;
+            if (hudCmds.empty())
+                return false;
+
+            const uint32_t winW = static_cast<uint32_t>(std::max(1, width));
+            const uint32_t winH = static_cast<uint32_t>(std::max(1, height));
+            if (hudHasUploadedTexture && hudLastWinW == winW && hudLastWinH == winH && hudCmds == hudLastCmds)
+                return true;
+
+            // Compute tight bounding box across all HUD commands so we only rasterize/upload/blend the active HUD area.
+            float minX = static_cast<float>(winW), minY = static_cast<float>(winH);
+            float maxX = 0.0f, maxY = 0.0f;
+            for (const HudCmd &c : hudCmds)
+            {
+                if (c.kind == 0 || c.kind == 1)
+                {
+                    minX = std::min(minX, c.x);
+                    minY = std::min(minY, c.y);
+                    maxX = std::max(maxX, c.x + c.w);
+                    maxY = std::max(maxY, c.y + c.h);
+                }
+                else if (c.kind == 2 && !c.text.empty())
+                {
+                    const float estW = c.param * 0.7f * static_cast<float>(c.text.size()) + 16.0f;
+                    const float estH = c.param * 1.4f + 8.0f;
+                    minX = std::min(minX, c.x - 4.0f);
+                    minY = std::min(minY, c.y - 4.0f);
+                    maxX = std::max(maxX, c.x + estW);
+                    maxY = std::max(maxY, c.y + estH);
+                }
+            }
+            const int x0 = std::clamp(static_cast<int>(std::floor(minX)) - 2, 0, static_cast<int>(winW) - 1);
+            const int y0 = std::clamp(static_cast<int>(std::floor(minY)) - 2, 0, static_cast<int>(winH) - 1);
+            const int x1 = std::clamp(static_cast<int>(std::ceil(maxX)) + 2, x0 + 1, static_cast<int>(winW));
+            const int y1 = std::clamp(static_cast<int>(std::ceil(maxY)) + 2, y0 + 1, static_cast<int>(winH));
+            const uint32_t w = static_cast<uint32_t>(x1 - x0);
+            const uint32_t h = static_cast<uint32_t>(y1 - y0);
+            hudOriginX = static_cast<float>(x0);
+            hudOriginY = static_cast<float>(y0);
+
             if (!hudCtx || hudW != w || hudH != h)
             {
-                releaseHudContext();
+                if (hudCtx)
+                {
+                    CGContextRelease(hudCtx);
+                    hudCtx = nullptr;
+                }
+                if (!hudColorSpace)
+                    hudColorSpace = CGColorSpaceCreateDeviceRGB();
                 hudW = w;
                 hudH = h;
                 hudPixels.assign(static_cast<size_t>(w) * h * 4u, 0u);
-                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-                hudCtx = CGBitmapContextCreate(hudPixels.data(), w, h, 8, w * 4u, cs,
+                hudCtx = CGBitmapContextCreate(hudPixels.data(), w, h, 8, w * 4u, hudColorSpace,
                                                static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
                                                    static_cast<uint32_t>(kCGBitmapByteOrder32Big));
-                CGColorSpaceRelease(cs);
                 if (hudCtx)
                 {
-                    // Flip to top-left origin matching raylib's 2D screen coordinates
                     CGContextTranslateCTM(hudCtx, 0.0, static_cast<CGFloat>(h));
                     CGContextScaleCTM(hudCtx, 1.0, -1.0);
                 }
             }
-            if (hudCtx && !hudClearedThisFrame)
+            else
             {
                 std::memset(hudPixels.data(), 0, hudPixels.size());
-                hudClearedThisFrame = true;
             }
-            hudDirty = true;
-            return hudCtx;
+            if (!hudCtx)
+                return false;
+
+            @autoreleasepool
+            {
+                for (const HudCmd &c : hudCmds)
+                {
+                    const float lx = c.x - hudOriginX;
+                    const float ly = c.y - hudOriginY;
+                    if (c.kind == 0)
+                    {
+                        CGContextSetRGBFillColor(hudCtx, c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0);
+                        CGContextFillRect(hudCtx, CGRectMake(lx, ly, c.w, c.h));
+                    }
+                    else if (c.kind == 1)
+                    {
+                        const CGFloat radius = std::min(c.w, c.h) * 0.5 * std::clamp(c.param, 0.0f, 1.0f);
+                        CGPathRef path = CGPathCreateWithRoundedRect(CGRectMake(lx, ly, c.w, c.h), radius, radius, nullptr);
+                        CGContextSetRGBFillColor(hudCtx, c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0);
+                        CGContextAddPath(hudCtx, path);
+                        CGContextFillPath(hudCtx);
+                        CGPathRelease(path);
+                    }
+                    else if (c.kind == 2 && !c.text.empty())
+                    {
+                        CTFontRef ctFont = cachedHudFont(c.param);
+                        const CGFloat comps[4] = {c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0};
+                        CGColorRef cgColor = CGColorCreate(hudColorSpace, comps);
+                        NSString *ns = [NSString stringWithUTF8String:c.text.c_str()];
+                        if (!ns)
+                            ns = @"";
+                        NSDictionary *attrs = @{
+                            (__bridge id)kCTFontAttributeName : (__bridge id)ctFont,
+                            (__bridge id)kCTForegroundColorAttributeName : (__bridge id)cgColor,
+                        };
+                        NSAttributedString *as = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
+                        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+                        CGFloat ascent = 0, descent = 0, leading = 0;
+                        CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+
+                        CGContextSaveGState(hudCtx);
+                        CGContextSetTextMatrix(hudCtx, CGAffineTransformMakeScale(1.0, -1.0));
+                        CGContextSetTextPosition(hudCtx, lx, ly + ascent);
+                        CTLineDraw(line, hudCtx);
+                        CGContextRestoreGState(hudCtx);
+
+                        CFRelease(line);
+                        CGColorRelease(cgColor);
+                    }
+                }
+            }
+            hudLastCmds = hudCmds;
+            hudLastWinW = winW;
+            hudLastWinH = winH;
+            hudHasUploadedTexture = true;
+            outFresh = true;
+            return true;
         }
 
         void syncDrawableSize()
@@ -500,6 +644,7 @@ namespace ps2x::metal4
             h.mouseWheelY = 0.0f;
             h.keyPressQueue.clear();
 
+            bool hadEvents = false;
             for (;;)
             {
                 NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
@@ -508,18 +653,29 @@ namespace ps2x::metal4
                                                    dequeue:YES];
                 if (!ev)
                     break;
+                hadEvents = true;
                 [NSApp sendEvent:ev];
             }
-            [NSApp updateWindows];
-            h.pollGameControllers();
+            static double s_lastWinUpdate = 0.0;
+            const double now = h.nowSeconds();
+            if (hadEvents || (now - s_lastWinUpdate) >= 0.05)
+            {
+                [NSApp updateWindows];
+                s_lastWinUpdate = now;
+            }
+            static double s_lastPadPoll = 0.0;
+            if ((now - s_lastPadPoll) >= 0.004 || hadEvents)
+            {
+                h.pollGameControllers();
+                s_lastPadPoll = now;
+            }
         }
     }
 
     void beginHudOverlay()
     {
         auto &h = host();
-        h.hudDirty = false;
-        h.hudClearedThisFrame = false;
+        h.hudCmds.clear();
     }
 
     void presentFrame(PresentParams params)
@@ -527,12 +683,25 @@ namespace ps2x::metal4
         auto &h = host();
         if (!h.presenter)
             return;
-        if (h.hudDirty && !h.hudPixels.empty() && h.hudW > 0 && h.hudH > 0)
+        bool overlayFresh = false;
+        if (h.rasterizeHudIfChanged(overlayFresh) && !h.hudPixels.empty() && h.hudW > 0 && h.hudH > 0)
         {
+            const float invW = 1.0f / static_cast<float>(std::max(1, h.width));
+            const float invH = 1.0f / static_cast<float>(std::max(1, h.height));
             params.overlayRgba = h.hudPixels.data();
             params.overlayWidth = h.hudW;
             params.overlayHeight = h.hudH;
+            params.overlayDstX = h.hudOriginX * invW;
+            params.overlayDstY = h.hudOriginY * invH;
+            params.overlayDstW = static_cast<float>(h.hudW) * invW;
+            params.overlayDstH = static_cast<float>(h.hudH) * invH;
             params.overlayVisible = true;
+            params.overlayFresh = overlayFresh;
+        }
+        else
+        {
+            params.overlayVisible = false;
+            params.overlayFresh = false;
         }
         h.presenter->present(params);
     }
@@ -654,8 +823,10 @@ void SetWindowTitle(const char *title)
 {
     @autoreleasepool
     {
-        if (host().window && title)
-            host().window.title = [NSString stringWithUTF8String:title];
+        auto &h = host();
+        // Borderless windows have no titlebar; updating NSWindow.title every second triggers a 4ms AppKit IPC stall.
+        if (h.window && title && (h.window.styleMask & NSWindowStyleMaskTitled) != 0)
+            h.window.title = [NSString stringWithUTF8String:title];
     }
 }
 
@@ -918,25 +1089,34 @@ void DrawRectangle(int posX, int posY, int width, int height, Color color)
 
 void DrawRectangleRec(Rectangle rec, Color color)
 {
-    CGContextRef ctx = host().ensureHudContextForDraw();
-    if (!ctx)
-        return;
-    CGContextSetRGBFillColor(ctx, color.r / 255.0, color.g / 255.0, color.b / 255.0, color.a / 255.0);
-    CGContextFillRect(ctx, CGRectMake(rec.x, rec.y, rec.width, rec.height));
+    HostState::HudCmd cmd{};
+    cmd.kind = 0;
+    cmd.x = rec.x;
+    cmd.y = rec.y;
+    cmd.w = rec.width;
+    cmd.h = rec.height;
+    cmd.r = color.r;
+    cmd.g = color.g;
+    cmd.b = color.b;
+    cmd.a = color.a;
+    host().hudCmds.push_back(std::move(cmd));
 }
 
 void DrawRectangleRounded(Rectangle rec, float roundness, int segments, Color color)
 {
     (void)segments;
-    CGContextRef ctx = host().ensureHudContextForDraw();
-    if (!ctx)
-        return;
-    const CGFloat radius = std::min(rec.width, rec.height) * 0.5 * std::clamp(roundness, 0.0f, 1.0f);
-    CGPathRef path = CGPathCreateWithRoundedRect(CGRectMake(rec.x, rec.y, rec.width, rec.height), radius, radius, nullptr);
-    CGContextSetRGBFillColor(ctx, color.r / 255.0, color.g / 255.0, color.b / 255.0, color.a / 255.0);
-    CGContextAddPath(ctx, path);
-    CGContextFillPath(ctx);
-    CGPathRelease(path);
+    HostState::HudCmd cmd{};
+    cmd.kind = 1;
+    cmd.x = rec.x;
+    cmd.y = rec.y;
+    cmd.w = rec.width;
+    cmd.h = rec.height;
+    cmd.param = roundness;
+    cmd.r = color.r;
+    cmd.g = color.g;
+    cmd.b = color.b;
+    cmd.a = color.a;
+    host().hudCmds.push_back(std::move(cmd));
 }
 
 Font GetFontDefault(void) { return Font{}; }
@@ -950,32 +1130,33 @@ Font LoadFontEx(const char *fileName, int fontSize, int *codepoints, int codepoi
 }
 void UnloadFont(Font font) { (void)font; }
 
-static CTFontRef makeHudCtFont(float fontSize)
-{
-    return CTFontCreateWithName(CFSTR("Menlo-Bold"), std::max(8.0f, fontSize * 0.85f), nullptr);
-}
-
 Vector2 MeasureTextEx(Font font, const char *text, float fontSize, float spacing)
 {
     (void)font;
     (void)spacing;
     if (!text || !*text)
         return Vector2{0.0f, fontSize};
-    @autoreleasepool
+    // Menlo-Bold is monospace: cache per-character advance width per font size to avoid CoreText allocations every frame.
+    auto &h = host();
+    const int key = std::max(8, static_cast<int>(std::lround(fontSize * 0.85f * 2.0f)));
+    static std::unordered_map<int, std::pair<float, float>> s_charMetrics;
+    auto it = s_charMetrics.find(key);
+    if (it == s_charMetrics.end())
     {
-        CTFontRef ctFont = makeHudCtFont(fontSize);
-        NSString *ns = [NSString stringWithUTF8String:text];
-        if (!ns)
-            ns = @"";
-        NSDictionary *attrs = @{(__bridge id)kCTFontAttributeName : (__bridge id)ctFont};
-        NSAttributedString *as = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
-        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
-        CGFloat ascent = 0, descent = 0, leading = 0;
-        const double w = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-        CFRelease(line);
-        CFRelease(ctFont);
-        return Vector2{static_cast<float>(w), static_cast<float>(ascent + descent)};
+        @autoreleasepool
+        {
+            CTFontRef ctFont = h.cachedHudFont(fontSize);
+            NSDictionary *attrs = @{(__bridge id)kCTFontAttributeName : (__bridge id)ctFont};
+            NSAttributedString *as = [[NSAttributedString alloc] initWithString:@"M" attributes:attrs];
+            CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+            CGFloat ascent = 0, descent = 0, leading = 0;
+            const double adv = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+            CFRelease(line);
+            it = s_charMetrics.emplace(key, std::make_pair(static_cast<float>(adv), static_cast<float>(ascent + descent))).first;
+        }
     }
+    const size_t len = std::strlen(text);
+    return Vector2{it->second.first * static_cast<float>(len), it->second.second};
 }
 
 void DrawTextEx(Font font, const char *text, Vector2 position, float fontSize, float spacing, Color tint)
@@ -984,39 +1165,17 @@ void DrawTextEx(Font font, const char *text, Vector2 position, float fontSize, f
     (void)spacing;
     if (!text || !*text)
         return;
-    CGContextRef ctx = host().ensureHudContextForDraw();
-    if (!ctx)
-        return;
-    @autoreleasepool
-    {
-        CTFontRef ctFont = makeHudCtFont(fontSize);
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        const CGFloat comps[4] = {tint.r / 255.0, tint.g / 255.0, tint.b / 255.0, tint.a / 255.0};
-        CGColorRef cgColor = CGColorCreate(cs, comps);
-        NSString *ns = [NSString stringWithUTF8String:text];
-        if (!ns)
-            ns = @"";
-        NSDictionary *attrs = @{
-            (__bridge id)kCTFontAttributeName : (__bridge id)ctFont,
-            (__bridge id)kCTForegroundColorAttributeName : (__bridge id)cgColor,
-        };
-        NSAttributedString *as = [[NSAttributedString alloc] initWithString:ns attributes:attrs];
-        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
-        CGFloat ascent = 0, descent = 0, leading = 0;
-        CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
-
-        CGContextSaveGState(ctx);
-        // Flip text matrix upright inside our top-left CTM
-        CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1.0, -1.0));
-        CGContextSetTextPosition(ctx, position.x, position.y + ascent);
-        CTLineDraw(line, ctx);
-        CGContextRestoreGState(ctx);
-
-        CFRelease(line);
-        CGColorRelease(cgColor);
-        CGColorSpaceRelease(cs);
-        CFRelease(ctFont);
-    }
+    HostState::HudCmd cmd{};
+    cmd.kind = 2;
+    cmd.x = position.x;
+    cmd.y = position.y;
+    cmd.param = fontSize;
+    cmd.r = tint.r;
+    cmd.g = tint.g;
+    cmd.b = tint.b;
+    cmd.a = tint.a;
+    cmd.text = text;
+    host().hudCmds.push_back(std::move(cmd));
 }
 
 // ---- Legacy raylib draw/texture/shader no-op stubs (never executed on macOS Metal 4 path) ----
