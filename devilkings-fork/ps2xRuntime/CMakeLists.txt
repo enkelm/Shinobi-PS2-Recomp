@@ -85,7 +85,38 @@ else()
         GIT_TAG "5.5" # we will migrate to 4.2.0 later, trust me it will be better
         GIT_PROGRESS TRUE
     )
-    FetchContent_MakeAvailable(raylib)
+    if(APPLE)
+        # LOCAL PATCH (macOS Metal 4): Build ONLY CoreAudio/miniaudio raudio.c (zero GLFW, zero OpenGL).
+        FetchContent_GetProperties(raylib)
+        if(NOT raylib_POPULATED)
+            FetchContent_Populate(raylib)
+        endif()
+        add_library(raylib_audio_macos STATIC
+            "${raylib_SOURCE_DIR}/src/raudio.c"
+        )
+        target_include_directories(raylib_audio_macos PUBLIC
+            "${raylib_SOURCE_DIR}/src"
+        )
+        target_include_directories(raylib_audio_macos PRIVATE
+            "${raylib_SOURCE_DIR}/src/external"
+        )
+        target_compile_definitions(raylib_audio_macos PRIVATE
+            SUPPORT_MODULE_RAUDIO=1
+            SUPPORT_FILEFORMAT_WAV=1
+            SUPPORT_FILEFORMAT_OGG=1
+            SUPPORT_FILEFORMAT_MP3=1
+            SUPPORT_FILEFORMAT_FLAC=1
+            SUPPORT_FILEFORMAT_XM=1
+            SUPPORT_FILEFORMAT_MOD=1
+        )
+        target_link_libraries(raylib_audio_macos PUBLIC
+            "-framework CoreAudio"
+            "-framework AudioToolbox"
+            "-framework CoreFoundation"
+        )
+    else()
+        FetchContent_MakeAvailable(raylib)
+    endif()
 
     # LOCAL PATCH (online co-op, 2026-11-29): ICE / STUN / TURN over UDP for the online session (src/lib/net).
     set(NO_TESTS ON CACHE BOOL "" FORCE)
@@ -98,7 +129,7 @@ else()
     )
     FetchContent_MakeAvailable(libjuice)
 
-    if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
+    if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID AND NOT APPLE)
         FetchContent_Declare(
             imgui
             GIT_REPOSITORY https://github.com/ocornut/imgui.git
@@ -250,7 +281,11 @@ if(PS2X_IS_VITA)
         pthread
     )
 else()
-    target_link_libraries(ps2_host_backend INTERFACE raylib)
+    if(APPLE)
+        target_link_libraries(ps2_host_backend INTERFACE raylib_audio_macos)
+    else()
+        target_link_libraries(ps2_host_backend INTERFACE raylib)
+    endif()
 
     if(PS2X_IS_ANDROID)
         target_link_libraries(ps2_host_backend INTERFACE log android)
@@ -675,6 +710,7 @@ elseif(APPLE)
         src/lib/macos/ps2_sysstats_macos.mm
         src/lib/macos/ps2_ingame_menu_macos.mm
         src/lib/macos/ps2_metal4_presenter.mm
+        src/lib/macos/ps2_metal4_window.mm
     )
     target_sources(ps2_runtime PRIVATE
         ${PS2X_MACOS_OBJCXX_SOURCES}
@@ -694,6 +730,10 @@ elseif(APPLE)
         "-framework AppKit"
         "-framework Metal"
         "-framework QuartzCore"
+        "-framework CoreGraphics"
+        "-framework CoreText"
+        "-framework ImageIO"
+        "-framework UniformTypeIdentifiers"
         "-framework WebKit"
         "-framework GameController"
         "-framework CoreHaptics"
@@ -749,7 +789,7 @@ target_link_libraries(ps2EntryRunner
     ps2_runtime
 )
 
-if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
+if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID AND NOT APPLE)
     target_sources(ps2EntryRunner PRIVATE
         src/lib/ps2_debug_panel.cpp
         src/lib/ps2_settings_menu.cpp

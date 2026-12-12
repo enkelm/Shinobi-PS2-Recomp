@@ -223,6 +223,52 @@ int main(int argc, char **argv)
             presenter.present(p);
         }
 
+        // Exercise Metal 4 optical-flow compute frame generation (2 shifted frames -> interpolated t=0.5 + HUD overlay)
+        std::vector<uint8_t> frame2(640u * 448u * 4u, 255u);
+        for (uint32_t y = 0; y < 448; ++y)
+        {
+            for (uint32_t x = 0; x < 640; ++x)
+            {
+                const size_t idx = (static_cast<size_t>(y) * 640u + x) * 4u;
+                const bool chk = (((x + 8u) / 32u) ^ (y / 32u)) & 1u;
+                frame2[idx + 0] = chk ? 220 : 30;
+                frame2[idx + 1] = chk ? 40 : 45;
+                frame2[idx + 2] = chk ? 50 : 180;
+                frame2[idx + 3] = 255;
+            }
+        }
+        std::vector<uint8_t> overlay(640u * 448u * 4u, 0u);
+        for (uint32_t y = 8; y < 32; ++y)
+            for (uint32_t x = 8; x < 160; ++x)
+            {
+                const size_t idx = (static_cast<size_t>(y) * 640u + x) * 4u;
+                overlay[idx + 0] = 0;
+                overlay[idx + 1] = 180;
+                overlay[idx + 2] = 0;
+                overlay[idx + 3] = 180;
+            }
+        {
+            ps2x::metal4::PresentParams p{};
+            p.rgba = frame.data();
+            p.width = 640;
+            p.height = 448;
+            p.frameFresh = true;
+            p.frameGen = true;
+            p.frameGenCut = true;
+            p.frameGenT = 1.0f;
+            p.vsync = false;
+            presenter.present(p);
+
+            p.rgba = frame2.data();
+            p.frameGenCut = false;
+            p.frameGenT = 0.5f;
+            p.overlayRgba = overlay.data();
+            p.overlayWidth = 640;
+            p.overlayHeight = 448;
+            p.overlayVisible = true;
+            presenter.present(p);
+        }
+
         int rc = 0;
         if (bridgePath && *bridgePath)
             rc = testPcsx2MetalBridge(bridgePath, presenter);

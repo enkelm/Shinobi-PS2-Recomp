@@ -33,6 +33,12 @@ namespace ps2x::metal4
         float subSrcX = 0.0f, subSrcY = 0.0f, subSrcW = 0.0f, subSrcH = 0.0f;
         float subDstX = 0.0f, subDstY = 0.0f, subDstW = 0.0f, subDstH = 0.0f;
 
+        // Optional 2D Retina HUD overlay (premultiplied RGBA8, full viewport)
+        const uint8_t *overlayRgba = nullptr;
+        uint32_t overlayWidth = 0;
+        uint32_t overlayHeight = 0;
+        bool overlayVisible = false;
+
         // Filter & presentation controls
         int filterMode = 0;   // 0 = plain/smooth, 1 = scanlines, 2 = CRT
         bool fxaa = false;
@@ -41,7 +47,8 @@ namespace ps2x::metal4
         bool dimForMenu = false;
         bool vsync = true;
         bool frameGen = false;
-        float frameGenT = 1.0f; // interpolation factor 0..1 between A and B
+        bool frameGenCut = false; // scene cut: reset A/B history instead of interpolating
+        float frameGenT = 1.0f;   // interpolation factor 0..1 between A and B
     };
 
     class Metal4Presenter

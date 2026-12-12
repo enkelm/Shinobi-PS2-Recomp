@@ -14,6 +14,16 @@
 #include "runtime/gs/gs_hud_layout.h"
 #include "runtime/gs/gs_pgs.h"
 #include "runtime/ps2_framegen.h"
+#if defined(__APPLE__) && defined(PS2X_HAVE_METAL4)
+#include "runtime/macos/ps2_metal4_window.h"
+namespace
+{
+    const uint8_t *g_m4FramePixels = nullptr;
+    uint32_t g_m4FrameWidth = 0;
+    uint32_t g_m4FrameHeight = 0;
+    bool g_m4FrameFresh = false;
+}
+#endif
 #include "runtime/ee_scheduler.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
@@ -2372,6 +2382,12 @@ static void UploadVulkanFrame(Texture2D &tex, uint64_t currentTick, uint32_t &ou
             UnloadImage(blank);
         }
         UpdateTexture(tex, pixels);
+#if defined(__APPLE__) && defined(PS2X_HAVE_METAL4)
+        g_m4FramePixels = pixels;
+        g_m4FrameWidth = width;
+        g_m4FrameHeight = height;
+        g_m4FrameFresh = true;
+#endif
         ps2x::framegen::noteFrame(pixels, width, height); // LOCAL PATCH: frame generation (cuts are never blended)
         s_width = width;
         s_height = height;
@@ -2539,6 +2555,12 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     }
 
     UpdateTexture(tex, s_uploadBuffer.data());
+#if defined(__APPLE__) && defined(PS2X_HAVE_METAL4)
+    g_m4FramePixels = s_uploadBuffer.data();
+    g_m4FrameWidth = FB_WIDTH;
+    g_m4FrameHeight = presentedHeight;
+    g_m4FrameFresh = true;
+#endif
     outWidth = width;
     outHeight = presentedHeight;
     s_lastHeight = presentedHeight;
@@ -5206,6 +5228,9 @@ void PS2Runtime::run()
     uint64_t tick = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
+#if defined(__APPLE__) && defined(PS2X_HAVE_METAL4)
+        ps2x::metal4::pumpEvents();
+#endif
         if (!introDone.load(std::memory_order_acquire) && intro)
         {
             presentation.apply(frameTex); // window mode (fullscreen / borderless), vsync: as the game will have them
@@ -5243,6 +5268,31 @@ void PS2Runtime::run()
                 if (IsGamepadAvailable(pad))
                     for (int button = GAMEPAD_BUTTON_LEFT_FACE_UP; button <= GAMEPAD_BUTTON_RIGHT_THUMB && !skip; ++button)
                         skip = IsGamepadButtonPressed(pad, button);
+#if defined(__APPLE__) && defined(PS2X_HAVE_METAL4)
+            {
+                ps2x::metal4::beginHudOverlay();
+                ps2x::metal4::PresentParams mp{};
+                mp.vsync = presentation.vsync != 0;
+                if (ip.shown && !ip.rgba.empty())
+                {
+                    const float sw = static_cast<float>(std::max(1, GetScreenWidth()));
+                    const float sh = static_cast<float>(std::max(1, GetScreenHeight()));
+                    const float vw = static_cast<float>(intro->width()), vh = static_cast<float>(intro->height());
+                    const float scale = std::min(sw / vw, sh / vh);
+                    const float dw = vw * scale, dh = vh * scale;
+                    mp.rgba = ip.rgba.data();
+                    mp.width = intro->width();
+                    mp.height = intro->height();
+                    mp.frameFresh = true;
+                    mp.dstX = (sw - dw) * 0.5f / sw;
+                    mp.dstY = (sh - dh) * 0.5f / sh;
+                    mp.dstW = dw / sw;
+                    mp.dstH = dh / sh;
+                    mp.bilinear = true;
+                }
+                ps2x::metal4::presentFrame(mp);
+            }
+#else
             BeginDrawing();
             ClearBackground(BLACK);
             if (ip.shown)
@@ -5256,6 +5306,7 @@ void PS2Runtime::run()
                                Vector2{0.0f, 0.0f}, 0.0f, WHITE);
             }
             EndDrawing();
+#endif
             if (skip || finished || t > intro->seconds() + 1.0 || WindowShouldClose())
             {
                 std::fprintf(stderr, "[intro] %s after %.1f s\n", skip ? "skipped" : "finished", t);
@@ -5460,6 +5511,83 @@ void PS2Runtime::run()
             (screenHeight - dstHeight) * 0.5f + centreShift * dstHeight,
             dstWidth,
             dstHeight};
+#if defined(__APPLE__) && defined(PS2X_HAVE_METAL4)
+        {
+            ps2x::metal4::beginHudOverlay();
+            presentation.drawFps(dstRect);
+            ps2xDrawRoomCode();
+            ps2xDrawShortcuts();
+            ps2xDrawHotkeyToast();
+
+            const float invW = 1.0f / std::max(1.0f, screenWidth);
+            const float invH = 1.0f / std::max(1.0f, screenHeight);
+            ps2x::metal4::PresentParams mp{};
+            mp.rgba = g_m4FramePixels;
+            mp.width = g_m4FrameWidth;
+            mp.height = g_m4FrameHeight;
+            mp.frameFresh = g_m4FrameFresh;
+            g_m4FrameFresh = false;
+            mp.srcX = srcRect.x;
+            mp.srcY = srcRect.y;
+            mp.srcW = srcRect.width;
+            mp.srcH = srcRect.height;
+            mp.dstX = dstRect.x * invW;
+            mp.dstY = dstRect.y * invH;
+            mp.dstW = dstRect.width * invW;
+            mp.dstH = dstRect.height * invH;
+            mp.filterMode = presentation.shaderMode;
+            mp.fxaa = presentation.antialias;
+            mp.sharpen = presentation.sharpen;
+            mp.bilinear = (presentation.filter != "sharp");
+            mp.dimForMenu = ps2x::ingame::isOpen();
+            mp.vsync = (presentation.vsync != 0);
+            ps2x::framegen::metal4State(mp.frameGen, mp.frameGenCut, mp.frameGenT);
+
+            // Optional HD replacement FMV
+            const uint8_t *hdPixels = nullptr;
+            uint32_t hdWidth = 0u, hdHeight = 0u;
+            bool hdFresh = false;
+            uint32_t movieW = 0u, movieH = 0u;
+            const bool playing = ps2xMoviePlaying(movieW, movieH);
+            const float regionTop = g_ps2MovieCutTop.load(std::memory_order_relaxed);
+            const float regionBottom = g_ps2MovieCutBottom.load(std::memory_order_relaxed);
+            const bool fullScreenMovie = movieH >= 430u;
+            if (playing && (fullScreenMovie || regionTop + regionBottom > 0.0f) &&
+                ps2x::fmv::current(hdPixels, hdWidth, hdHeight, hdFresh) && hdPixels && srcRect.width > 0.0f &&
+                srcRect.height > 0.0f)
+            {
+                const float top = fullScreenMovie ? 0.0f : regionTop;
+                const float bottom = fullScreenMovie ? 0.0f : regionBottom;
+                const float y0 = srcHeight * top, y1 = srcHeight * (1.0f - bottom);
+                const float sx = dstRect.width / srcRect.width, sy = dstRect.height / srcRect.height;
+                mp.hdMovieRgba = hdPixels;
+                mp.hdMovieWidth = hdWidth;
+                mp.hdMovieHeight = hdHeight;
+                mp.hdMovieFresh = hdFresh;
+                mp.hdMovieDstX = (dstRect.x + (0.0f - srcRect.x) * sx) * invW;
+                mp.hdMovieDstY = (dstRect.y + (y0 - srcRect.y) * sy) * invH;
+                mp.hdMovieDstW = (srcWidth * sx) * invW;
+                mp.hdMovieDstH = ((y1 - y0) * sy) * invH;
+            }
+
+            // Optional IMAX subtitle strip (Metal 4 MTLBlendOperationMax pass)
+            if (movieSubtitles && srcRect.height > 0.0f)
+            {
+                const float h = subtitleSrc.height * (dstRect.height / srcRect.height);
+                mp.hasSubtitles = true;
+                mp.subSrcX = subtitleSrc.x;
+                mp.subSrcY = subtitleSrc.y;
+                mp.subSrcW = subtitleSrc.width;
+                mp.subSrcH = subtitleSrc.height;
+                mp.subDstX = dstRect.x * invW;
+                mp.subDstY = (dstRect.y + dstRect.height - h - dstRect.height * 0.02f) * invH;
+                mp.subDstW = dstRect.width * invW;
+                mp.subDstH = h * invH;
+            }
+
+            ps2x::metal4::presentFrame(mp);
+        }
+#else
         presentation.drawFrame(shownTex, srcRect, dstRect);
         // LOCAL PATCH (HD movies, GitHub #31, ps2_fmv_replace.cpp): a replacement video's picture over the movie's own
         // rows (the rows NoteMovieBars found; a full-screen movie covers the whole picture). The game's subtitles,
@@ -5571,6 +5699,7 @@ void PS2Runtime::run()
             }
         }
         EndDrawing();
+#endif
         // LOCAL PATCH: low latency ([video] low_latency). Wait here until the graphics card has really shown this frame,
         // so the driver never queues finished frames ahead of the screen (usually 1-2 frames, 16-33 ms, of delay): the
         // same idea as NVIDIA Reflex, which does not exist for OpenGL. The game itself runs on other threads, so only

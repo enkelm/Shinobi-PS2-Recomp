@@ -45,6 +45,23 @@ namespace ps2x::metal4
             int32_t isSubtitlePass;
         };
 
+        struct alignas(16) FlowSearchUniforms
+        {
+            float outSize[2];
+            float fullSize[2];
+            int32_t hasCoarse;
+            int32_t radius;
+            float levelScale;
+            float pad;
+        };
+
+        struct alignas(16) FlowInterpUniforms
+        {
+            float outSize[2];
+            float t;
+            float pad;
+        };
+
         std::string loadShaderSource()
         {
             const char *candidates[] = {
@@ -80,18 +97,23 @@ namespace ps2x::metal4
             return {};
         }
 
-        id<MTLTexture> makePrivateRgbaTexture(id<MTLDevice> device, uint32_t w, uint32_t h, NSString *label)
+        id<MTLTexture> makePrivateTexture(id<MTLDevice> device, MTLPixelFormat fmt, uint32_t w, uint32_t h, NSString *label)
         {
             MTLTextureDescriptor *desc =
-                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                   width:w
-                                                                  height:h
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                   width:std::max(1u, w)
+                                                                  height:std::max(1u, h)
                                                                mipmapped:NO];
             desc.storageMode = MTLStorageModePrivate;
             desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
             id<MTLTexture> tex = [device newTextureWithDescriptor:desc];
             tex.label = label;
             return tex;
+        }
+
+        id<MTLTexture> makePrivateRgbaTexture(id<MTLDevice> device, uint32_t w, uint32_t h, NSString *label)
+        {
+            return makePrivateTexture(device, MTLPixelFormatRGBA8Unorm, w, h, label);
         }
     }
 
@@ -120,6 +142,7 @@ namespace ps2x::metal4
         id<MTLLibrary> library = nil;
         id<MTLRenderPipelineState> presentPso = nil;
         id<MTLRenderPipelineState> subtitleMaxPso = nil;
+        id<MTLRenderPipelineState> overlayPso = nil;
         id<MTLComputePipelineState> fgDownsamplePso = nil;
         id<MTLComputePipelineState> fgSearchPso = nil;
         id<MTLComputePipelineState> fgInterpPso = nil;
@@ -128,9 +151,22 @@ namespace ps2x::metal4
 
         // GPU-private textures
         id<MTLTexture> gameTex = nil;
+        id<MTLTexture> gameTexPrev = nil;
         uint32_t gameW = 0, gameH = 0;
         id<MTLTexture> movieTex = nil;
         uint32_t movieW = 0, movieH = 0;
+        id<MTLTexture> overlayTex = nil;
+        uint32_t overlayW = 0, overlayH = 0;
+
+        // Optical-flow frame generation pyramid & flow buffers (Metal 4 compute)
+        std::array<id<MTLTexture>, 3> fgLumaA = {nil, nil, nil}; // 1/2, 1/4, 1/8
+        std::array<id<MTLTexture>, 3> fgLumaB = {nil, nil, nil}; // 1/2, 1/4, 1/8
+        id<MTLTexture> fgFlowCoarse = nil; // 1/8 RGBA16Float
+        id<MTLTexture> fgFlowFine = nil;   // 1/4 RGBA16Float
+        id<MTLTexture> fgOutTex = nil;     // full-res interpolated RGBA8Unorm
+        uint32_t fgW = 0, fgH = 0;
+        bool fgHasPrev = false;
+        bool fgHasPair = false;
 
         uint32_t drawableW = 1280;
         uint32_t drawableH = 720;
@@ -147,10 +183,22 @@ namespace ps2x::metal4
                 if (stagingBuffers[i])
                     [residencySet addAllocation:stagingBuffers[i]];
             }
-            if (gameTex)
-                [residencySet addAllocation:gameTex];
-            if (movieTex)
-                [residencySet addAllocation:movieTex];
+            auto addTex = [&](id<MTLTexture> t) {
+                if (t)
+                    [residencySet addAllocation:t];
+            };
+            addTex(gameTex);
+            addTex(gameTexPrev);
+            addTex(movieTex);
+            addTex(overlayTex);
+            for (int l = 0; l < 3; ++l)
+            {
+                addTex(fgLumaA[l]);
+                addTex(fgLumaB[l]);
+            }
+            addTex(fgFlowCoarse);
+            addTex(fgFlowFine);
+            addTex(fgOutTex);
             [residencySet commit];
         }
 
@@ -170,13 +218,58 @@ namespace ps2x::metal4
         {
             if (w == 0 || h == 0)
                 return false;
-            if (gameTex && gameW == w && gameH == h)
+            if (gameTex && gameTexPrev && gameW == w && gameH == h)
                 return true;
-            gameTex = makePrivateRgbaTexture(device, w, h, @"ShinobiGameFrame");
+            gameTex = makePrivateRgbaTexture(device, w, h, @"ShinobiGameFrameB");
+            gameTexPrev = makePrivateRgbaTexture(device, w, h, @"ShinobiGameFrameA");
             gameW = w;
             gameH = h;
+            fgHasPrev = false;
+            fgHasPair = false;
             rebuildResidencySet();
-            return gameTex != nil;
+            return gameTex != nil && gameTexPrev != nil;
+        }
+
+        bool ensureFrameGenTextures(uint32_t w, uint32_t h)
+        {
+            if (w < 16 || h < 16)
+                return false;
+            if (fgOutTex && fgW == w && fgH == h)
+                return true;
+            const uint32_t w2 = std::max(1u, w / 2u), h2 = std::max(1u, h / 2u);
+            const uint32_t w4 = std::max(1u, w / 4u), h4 = std::max(1u, h / 4u);
+            const uint32_t w8 = std::max(1u, w / 8u), h8 = std::max(1u, h / 8u);
+            const uint32_t lw[3] = {w2, w4, w8};
+            const uint32_t lh[3] = {h2, h4, h8};
+            for (int i = 0; i < 3; ++i)
+            {
+                fgLumaA[i] = makePrivateTexture(device, MTLPixelFormatRGBA16Float, lw[i], lh[i],
+                                                [NSString stringWithFormat:@"ShinobiFGLumaA_%d", i]);
+                fgLumaB[i] = makePrivateTexture(device, MTLPixelFormatRGBA16Float, lw[i], lh[i],
+                                                [NSString stringWithFormat:@"ShinobiFGLumaB_%d", i]);
+            }
+            fgFlowCoarse = makePrivateTexture(device, MTLPixelFormatRGBA16Float, w8, h8, @"ShinobiFGFlowCoarse");
+            fgFlowFine = makePrivateTexture(device, MTLPixelFormatRGBA16Float, w4, h4, @"ShinobiFGFlowFine");
+            fgOutTex = makePrivateRgbaTexture(device, w, h, @"ShinobiFGOutput");
+            fgW = w;
+            fgH = h;
+            fgHasPrev = false;
+            fgHasPair = false;
+            rebuildResidencySet();
+            return fgOutTex != nil && fgFlowCoarse != nil && fgFlowFine != nil;
+        }
+
+        bool ensureOverlayTexture(uint32_t w, uint32_t h)
+        {
+            if (w == 0 || h == 0)
+                return false;
+            if (overlayTex && overlayW == w && overlayH == h)
+                return true;
+            overlayTex = makePrivateRgbaTexture(device, w, h, @"ShinobiHudOverlay");
+            overlayW = w;
+            overlayH = h;
+            rebuildResidencySet();
+            return overlayTex != nil;
         }
 
         bool ensureMovieTexture(uint32_t w, uint32_t h)
@@ -270,6 +363,29 @@ namespace ps2x::metal4
                 }
             }
 
+            // Premultiplied-alpha 2D HUD overlay PSO
+            {
+                MTL4RenderPipelineDescriptor *rp = [[MTL4RenderPipelineDescriptor alloc] init];
+                rp.label = @"ShinobiHudOverlayPSO";
+                rp.vertexFunctionDescriptor = makeFn(@"shinobi_present_vs");
+                rp.fragmentFunctionDescriptor = makeFn(@"shinobi_overlay_fs");
+                rp.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                rp.colorAttachments[0].blendingState = MTL4BlendStateEnabled;
+                rp.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+                rp.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                rp.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+                rp.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+                rp.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                rp.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+                overlayPso = [compiler4 newRenderPipelineStateWithDescriptor:rp compilerTaskOptions:nil error:&error];
+                if (!overlayPso)
+                {
+                    std::fprintf(stderr, "[metal4] overlay PSO failed: %s\n",
+                                 error ? error.localizedDescription.UTF8String : "unknown");
+                    return false;
+                }
+            }
+
             // Optical-flow frame generation compute PSOs
             auto makeComputePso = [&](NSString *fnName, NSString *label) -> id<MTLComputePipelineState> {
                 MTL4ComputePipelineDescriptor *cp = [[MTL4ComputePipelineDescriptor alloc] init];
@@ -341,7 +457,7 @@ namespace ps2x::metal4
 
             MTLResidencySetDescriptor *rsDesc = [[MTLResidencySetDescriptor alloc] init];
             rsDesc.label = @"ShinobiMetal4ResidencySet";
-            rsDesc.initialCapacity = 16;
+            rsDesc.initialCapacity = 32;
             residencySet = [device newResidencySetWithDescriptor:rsDesc error:&error];
             if (residencySet)
             {
@@ -463,52 +579,209 @@ namespace ps2x::metal4
             id<MTL4CommandBuffer> cmd = m_impl->cmd4;
             [cmd beginCommandBufferWithAllocator:allocator];
 
-            // 1. Upload fresh RGBA8 game / HD movie pixels via staging buffer -> GPU-private texture
-            //    using Metal 4's unified compute command encoder (blit encoder was removed in Metal 4).
+            // 1. Upload fresh RGBA8 game / HD movie / HUD overlay pixels via staging buffer -> GPU-private texture
+            //    and run Metal 4 optical-flow compute shaders when frame generation is active.
             const bool uploadGame = params.rgba && params.width > 0 && params.height > 0 &&
                                     (params.frameFresh || !m_impl->gameTex) &&
                                     m_impl->ensureGameTexture(params.width, params.height);
             const bool uploadMovie = params.hdMovieRgba && params.hdMovieWidth > 0 && params.hdMovieHeight > 0 &&
                                      (params.hdMovieFresh || !m_impl->movieTex) &&
                                      m_impl->ensureMovieTexture(params.hdMovieWidth, params.hdMovieHeight);
+            const bool uploadOverlay = params.overlayVisible && params.overlayRgba &&
+                                       params.overlayWidth > 0 && params.overlayHeight > 0 &&
+                                       m_impl->ensureOverlayTexture(params.overlayWidth, params.overlayHeight);
+            const bool wantFg = params.frameGen && m_impl->fgDownsamplePso && m_impl->fgSearchPso &&
+                                m_impl->fgInterpPso && m_impl->gameTex &&
+                                m_impl->ensureFrameGenTextures(m_impl->gameW, m_impl->gameH);
 
-            if (uploadGame || uploadMovie)
+            if (uploadGame && wantFg)
+            {
+                if (params.frameGenCut)
+                {
+                    m_impl->fgHasPrev = false;
+                    m_impl->fgHasPair = false;
+                }
+                else if (m_impl->fgHasPrev)
+                {
+                    std::swap(m_impl->gameTex, m_impl->gameTexPrev);
+                    std::swap(m_impl->fgLumaA, m_impl->fgLumaB);
+                }
+            }
+            else if (!wantFg)
+            {
+                m_impl->fgHasPrev = false;
+                m_impl->fgHasPair = false;
+            }
+
+            uint8_t *uniformBase = static_cast<uint8_t *>(m_impl->uniformBuffers[slot].contents);
+            const MTLGPUAddress uniformGpuBase = m_impl->uniformBuffers[slot].gpuAddress;
+            size_t uniformOffset = 0;
+
+            auto writeStructUniform = [&](const void *data, size_t sz) -> MTLGPUAddress {
+                uniformOffset = (uniformOffset + 255u) & ~size_t(255u);
+                std::memcpy(uniformBase + uniformOffset, data, sz);
+                const MTLGPUAddress addr = uniformGpuBase + uniformOffset;
+                uniformOffset += sz;
+                return addr;
+            };
+
+            bool ranCompute = false;
+            bool fgInterpolated = false;
+
+            if (uploadGame || uploadMovie || uploadOverlay || (wantFg && m_impl->fgHasPair))
             {
                 const size_t gameBytes = uploadGame ? static_cast<size_t>(params.width) * params.height * 4u : 0u;
                 const size_t movieOffset = (gameBytes + 255u) & ~size_t(255u);
                 const size_t movieBytes = uploadMovie ? static_cast<size_t>(params.hdMovieWidth) * params.hdMovieHeight * 4u : 0u;
-                id<MTLBuffer> staging = m_impl->ensureStagingBuffer(slot, movieOffset + movieBytes);
-                uint8_t *dstPtr = static_cast<uint8_t *>(staging.contents);
+                const size_t overlayOffset = (movieOffset + movieBytes + 255u) & ~size_t(255u);
+                const size_t overlayBytes = uploadOverlay ? static_cast<size_t>(params.overlayWidth) * params.overlayHeight * 4u : 0u;
+                const size_t totalStaging = overlayOffset + overlayBytes;
 
-                id<MTL4ComputeCommandEncoder> copyEnc = [cmd computeCommandEncoder];
-                copyEnc.label = @"ShinobiTextureUpload";
-                if (uploadGame)
+                id<MTL4ComputeCommandEncoder> compEnc = [cmd computeCommandEncoder];
+                compEnc.label = @"ShinobiUploadAndFrameGen";
+
+                if (totalStaging > 0)
                 {
-                    std::memcpy(dstPtr, params.rgba, gameBytes);
-                    [copyEnc copyFromBuffer:staging
-                               sourceOffset:0
-                          sourceBytesPerRow:params.width * 4u
-                        sourceBytesPerImage:gameBytes
-                                 sourceSize:MTLSizeMake(params.width, params.height, 1)
-                                  toTexture:m_impl->gameTex
-                           destinationSlice:0
-                           destinationLevel:0
-                          destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    id<MTLBuffer> staging = m_impl->ensureStagingBuffer(slot, totalStaging);
+                    uint8_t *dstPtr = static_cast<uint8_t *>(staging.contents);
+                    if (uploadGame)
+                    {
+                        std::memcpy(dstPtr, params.rgba, gameBytes);
+                        [compEnc copyFromBuffer:staging
+                                   sourceOffset:0
+                              sourceBytesPerRow:params.width * 4u
+                            sourceBytesPerImage:gameBytes
+                                     sourceSize:MTLSizeMake(params.width, params.height, 1)
+                                      toTexture:m_impl->gameTex
+                               destinationSlice:0
+                               destinationLevel:0
+                              destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    }
+                    if (uploadMovie)
+                    {
+                        std::memcpy(dstPtr + movieOffset, params.hdMovieRgba, movieBytes);
+                        [compEnc copyFromBuffer:staging
+                                   sourceOffset:movieOffset
+                              sourceBytesPerRow:params.hdMovieWidth * 4u
+                            sourceBytesPerImage:movieBytes
+                                     sourceSize:MTLSizeMake(params.hdMovieWidth, params.hdMovieHeight, 1)
+                                      toTexture:m_impl->movieTex
+                               destinationSlice:0
+                               destinationLevel:0
+                              destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    }
+                    if (uploadOverlay)
+                    {
+                        std::memcpy(dstPtr + overlayOffset, params.overlayRgba, overlayBytes);
+                        [compEnc copyFromBuffer:staging
+                                   sourceOffset:overlayOffset
+                              sourceBytesPerRow:params.overlayWidth * 4u
+                            sourceBytesPerImage:overlayBytes
+                                     sourceSize:MTLSizeMake(params.overlayWidth, params.overlayHeight, 1)
+                                      toTexture:m_impl->overlayTex
+                               destinationSlice:0
+                               destinationLevel:0
+                              destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    }
                 }
-                if (uploadMovie)
+
+                // Optical-flow frame generation compute pipeline (Metal 4)
+                if (wantFg)
                 {
-                    std::memcpy(dstPtr + movieOffset, params.hdMovieRgba, movieBytes);
-                    [copyEnc copyFromBuffer:staging
-                               sourceOffset:movieOffset
-                          sourceBytesPerRow:params.hdMovieWidth * 4u
-                        sourceBytesPerImage:movieBytes
-                                 sourceSize:MTLSizeMake(params.hdMovieWidth, params.hdMovieHeight, 1)
-                                  toTexture:m_impl->movieTex
-                           destinationSlice:0
-                           destinationLevel:0
-                          destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    auto dispatch2d = [&](id<MTLComputePipelineState> pso, uint32_t w, uint32_t h) {
+                        [compEnc setComputePipelineState:pso];
+                        [compEnc setArgumentTable:m_impl->argTable4];
+                        const MTLSize tg = MTLSizeMake(16, 16, 1);
+                        const MTLSize grid = MTLSizeMake((w + 15u) / 16u, (h + 15u) / 16u, 1);
+                        [compEnc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+                    };
+
+                    if (uploadGame)
+                    {
+                        [compEnc barrierAfterEncoderStages:MTLStageBlit
+                                       beforeEncoderStages:MTLStageDispatch
+                                         visibilityOptions:MTL4VisibilityOptionDevice];
+
+                        // Build 3-level luma pyramid for B (1/2, 1/4, 1/8)
+                        id<MTLTexture> prevSrc = m_impl->gameTex;
+                        for (int lvl = 0; lvl < 3; ++lvl)
+                        {
+                            id<MTLTexture> dst = m_impl->fgLumaB[lvl];
+                            [m_impl->argTable4 setTexture:prevSrc.gpuResourceID atIndex:0];
+                            [m_impl->argTable4 setTexture:dst.gpuResourceID atIndex:1];
+                            dispatch2d(m_impl->fgDownsamplePso, static_cast<uint32_t>(dst.width),
+                                       static_cast<uint32_t>(dst.height));
+                            [compEnc barrierAfterEncoderStages:MTLStageDispatch
+                                           beforeEncoderStages:MTLStageDispatch
+                                             visibilityOptions:MTL4VisibilityOptionDevice];
+                            prevSrc = dst;
+                        }
+
+                        if (m_impl->fgHasPrev)
+                        {
+                            // Coarse optical-flow search at 1/8 resolution
+                            FlowSearchUniforms suCoarse{};
+                            suCoarse.outSize[0] = static_cast<float>(m_impl->fgFlowCoarse.width);
+                            suCoarse.outSize[1] = static_cast<float>(m_impl->fgFlowCoarse.height);
+                            suCoarse.fullSize[0] = static_cast<float>(m_impl->gameW);
+                            suCoarse.fullSize[1] = static_cast<float>(m_impl->gameH);
+                            suCoarse.hasCoarse = 0;
+                            suCoarse.radius = 3;
+                            suCoarse.levelScale = 8.0f;
+                            [m_impl->argTable4 setAddress:writeStructUniform(&suCoarse, sizeof(suCoarse)) atIndex:0];
+                            [m_impl->argTable4 setTexture:m_impl->fgLumaA[2].gpuResourceID atIndex:0];
+                            [m_impl->argTable4 setTexture:m_impl->fgLumaB[2].gpuResourceID atIndex:1];
+                            [m_impl->argTable4 setTexture:m_impl->fgLumaA[2].gpuResourceID atIndex:2];
+                            [m_impl->argTable4 setTexture:m_impl->fgFlowCoarse.gpuResourceID atIndex:3];
+                            dispatch2d(m_impl->fgSearchPso, static_cast<uint32_t>(m_impl->fgFlowCoarse.width),
+                                       static_cast<uint32_t>(m_impl->fgFlowCoarse.height));
+                            [compEnc barrierAfterEncoderStages:MTLStageDispatch
+                                           beforeEncoderStages:MTLStageDispatch
+                                             visibilityOptions:MTL4VisibilityOptionDevice];
+
+                            // Fine optical-flow search at 1/4 resolution seeded by 1/8 coarse field
+                            FlowSearchUniforms suFine{};
+                            suFine.outSize[0] = static_cast<float>(m_impl->fgFlowFine.width);
+                            suFine.outSize[1] = static_cast<float>(m_impl->fgFlowFine.height);
+                            suFine.fullSize[0] = static_cast<float>(m_impl->gameW);
+                            suFine.fullSize[1] = static_cast<float>(m_impl->gameH);
+                            suFine.hasCoarse = 1;
+                            suFine.radius = 2;
+                            suFine.levelScale = 4.0f;
+                            [m_impl->argTable4 setAddress:writeStructUniform(&suFine, sizeof(suFine)) atIndex:0];
+                            [m_impl->argTable4 setTexture:m_impl->fgLumaA[1].gpuResourceID atIndex:0];
+                            [m_impl->argTable4 setTexture:m_impl->fgLumaB[1].gpuResourceID atIndex:1];
+                            [m_impl->argTable4 setTexture:m_impl->fgFlowCoarse.gpuResourceID atIndex:2];
+                            [m_impl->argTable4 setTexture:m_impl->fgFlowFine.gpuResourceID atIndex:3];
+                            dispatch2d(m_impl->fgSearchPso, static_cast<uint32_t>(m_impl->fgFlowFine.width),
+                                       static_cast<uint32_t>(m_impl->fgFlowFine.height));
+                            [compEnc barrierAfterEncoderStages:MTLStageDispatch
+                                           beforeEncoderStages:MTLStageDispatch
+                                             visibilityOptions:MTL4VisibilityOptionDevice];
+                            m_impl->fgHasPair = true;
+                        }
+                        m_impl->fgHasPrev = true;
+                        ranCompute = true;
+                    }
+
+                    if (m_impl->fgHasPair && params.frameGenT > 0.01f && params.frameGenT < 0.99f)
+                    {
+                        FlowInterpUniforms iu{};
+                        iu.outSize[0] = static_cast<float>(m_impl->gameW);
+                        iu.outSize[1] = static_cast<float>(m_impl->gameH);
+                        iu.t = std::clamp(params.frameGenT, 0.0f, 1.0f);
+                        [m_impl->argTable4 setAddress:writeStructUniform(&iu, sizeof(iu)) atIndex:0];
+                        [m_impl->argTable4 setTexture:m_impl->gameTexPrev.gpuResourceID atIndex:0];
+                        [m_impl->argTable4 setTexture:m_impl->gameTex.gpuResourceID atIndex:1];
+                        [m_impl->argTable4 setTexture:m_impl->fgFlowFine.gpuResourceID atIndex:2];
+                        [m_impl->argTable4 setTexture:m_impl->fgOutTex.gpuResourceID atIndex:3];
+                        dispatch2d(m_impl->fgInterpPso, m_impl->gameW, m_impl->gameH);
+                        ranCompute = true;
+                        fgInterpolated = true;
+                    }
                 }
-                [copyEnc endEncoding];
+
+                [compEnc endEncoding];
             }
 
             // 2. Render pass targeting the CAMetalDrawable
@@ -522,28 +795,26 @@ namespace ps2x::metal4
             id<MTL4RenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
             enc.label = @"ShinobiMetal4PresentPass";
 
-            // Ensure copy uploads finish before fragment reads (Metal 4 intra-command-buffer barrier).
-            if (uploadGame || uploadMovie)
-                [enc barrierAfterQueueStages:MTLStageBlit beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+            // Ensure copy uploads and compute framegen finish before fragment reads.
+            if (uploadGame || uploadMovie || uploadOverlay || ranCompute)
+            {
+                const MTLStages srcStages = (uploadGame || uploadMovie || uploadOverlay ? MTLStageBlit : 0) |
+                                            (ranCompute ? MTLStageDispatch : 0);
+                [enc barrierAfterQueueStages:srcStages beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+            }
 
             const uint32_t vpW = static_cast<uint32_t>(drawable.texture.width);
             const uint32_t vpH = static_cast<uint32_t>(drawable.texture.height);
             [enc setViewport:(MTLViewport){0.0, 0.0, static_cast<double>(vpW), static_cast<double>(vpH), 0.0, 1.0}];
 
-            uint8_t *uniformBase = static_cast<uint8_t *>(m_impl->uniformBuffers[slot].contents);
-            const MTLGPUAddress uniformGpuBase = m_impl->uniformBuffers[slot].gpuAddress;
-            size_t uniformOffset = 0;
-
             auto writeUniforms = [&](const PresentUniforms &u) -> MTLGPUAddress {
-                uniformOffset = (uniformOffset + 255u) & ~size_t(255u);
-                std::memcpy(uniformBase + uniformOffset, &u, sizeof(u));
-                const MTLGPUAddress addr = uniformGpuBase + uniformOffset;
-                uniformOffset += sizeof(u);
-                return addr;
+                return writeStructUniform(&u, sizeof(u));
             };
 
+            id<MTLTexture> shownGameTex = (fgInterpolated && m_impl->fgOutTex) ? m_impl->fgOutTex : m_impl->gameTex;
+
             // Main game quad
-            if (m_impl->gameTex)
+            if (shownGameTex)
             {
                 const float gw = static_cast<float>(m_impl->gameW);
                 const float gh = static_cast<float>(m_impl->gameH);
@@ -576,7 +847,7 @@ namespace ps2x::metal4
 
                 const MTLGPUAddress uAddr = writeUniforms(u);
                 [m_impl->argTable4 setAddress:uAddr atIndex:0];
-                [m_impl->argTable4 setTexture:m_impl->gameTex.gpuResourceID atIndex:0];
+                [m_impl->argTable4 setTexture:shownGameTex.gpuResourceID atIndex:0];
                 [m_impl->argTable4 setSamplerState:m_impl->linearSampler.gpuResourceID atIndex:0];
                 [m_impl->argTable4 setSamplerState:m_impl->pointSampler.gpuResourceID atIndex:1];
 
@@ -637,6 +908,29 @@ namespace ps2x::metal4
                 [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             }
 
+            // Optional 2D Retina HUD overlay pass (FPS telemetry, room code, hotkey toast)
+            if (params.overlayVisible && m_impl->overlayTex && m_impl->overlayPso)
+            {
+                PresentUniforms u{};
+                u.srcRectUv[0] = 0.0f;
+                u.srcRectUv[1] = 0.0f;
+                u.srcRectUv[2] = 1.0f;
+                u.srcRectUv[3] = 1.0f;
+                u.dstRectNdc[0] = -1.0f;
+                u.dstRectNdc[1] = -1.0f;
+                u.dstRectNdc[2] = 1.0f;
+                u.dstRectNdc[3] = 1.0f;
+                u.useBilinear = 1;
+
+                const MTLGPUAddress uAddr = writeUniforms(u);
+                [m_impl->argTable4 setAddress:uAddr atIndex:0];
+                [m_impl->argTable4 setTexture:m_impl->overlayTex.gpuResourceID atIndex:0];
+                [m_impl->argTable4 setSamplerState:m_impl->linearSampler.gpuResourceID atIndex:0];
+                [enc setRenderPipelineState:m_impl->overlayPso];
+                [enc setArgumentTable:m_impl->argTable4 atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            }
+
             [enc endEncoding];
             [cmd endCommandBuffer];
 
@@ -663,7 +957,19 @@ namespace ps2x::metal4
                 [m_impl->queue4 removeResidencySet:m_impl->residencySet];
             m_impl->residencySet = nil;
             m_impl->gameTex = nil;
+            m_impl->gameTexPrev = nil;
             m_impl->movieTex = nil;
+            m_impl->overlayTex = nil;
+            for (int l = 0; l < 3; ++l)
+            {
+                m_impl->fgLumaA[l] = nil;
+                m_impl->fgLumaB[l] = nil;
+            }
+            m_impl->fgFlowCoarse = nil;
+            m_impl->fgFlowFine = nil;
+            m_impl->fgOutTex = nil;
+            m_impl->fgHasPrev = false;
+            m_impl->fgHasPair = false;
             for (uint32_t i = 0; i < kMaxInFlight; ++i)
             {
                 m_impl->allocators4[i] = nil;
@@ -674,6 +980,7 @@ namespace ps2x::metal4
             m_impl->argTable4 = nil;
             m_impl->presentPso = nil;
             m_impl->subtitleMaxPso = nil;
+            m_impl->overlayPso = nil;
             m_impl->fgDownsamplePso = nil;
             m_impl->fgSearchPso = nil;
             m_impl->fgInterpPso = nil;

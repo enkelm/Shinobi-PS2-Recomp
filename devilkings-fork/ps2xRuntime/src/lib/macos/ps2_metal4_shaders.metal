@@ -140,6 +140,14 @@ fragment float4 shinobi_present_fs(VertexOut in [[stage_in]],
     return float4(color, 1.0f);
 }
 
+// Premultiplied-alpha 2D Retina HUD overlay (FPS stats, room code, hotkey toast)
+fragment float4 shinobi_overlay_fs(VertexOut in [[stage_in]],
+                                   texture2d<float> overlayTex [[texture(0)]],
+                                   sampler linSampler [[sampler(0)]])
+{
+    return overlayTex.sample(linSampler, in.uv);
+}
+
 // ---- Optical-flow frame generation compute kernels (Metal 4 compute pipeline) ----
 
 struct FlowSearchUniforms

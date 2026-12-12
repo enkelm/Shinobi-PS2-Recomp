@@ -16,6 +16,141 @@
 #include "runtime/ps2_framegen.h"
 #include "runtime/ps2_settings.h"
 
+#if defined(__APPLE__) && defined(PS2X_HAVE_METAL4)
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+namespace ps2x::framegen
+{
+    namespace
+    {
+        struct Metal4FgState
+        {
+            std::vector<float> signature;
+            bool cut = true;
+            bool hasA = false;
+            bool hasB = false;
+            double timeA = 0.0;
+            double timeB = 0.0;
+            bool pairUsable = false;
+            uint64_t shownCount = 0;
+            double shownSince = 0.0;
+            float shownRate = 0.0f;
+            bool activeNow = false;
+        };
+
+        Metal4FgState &m4st()
+        {
+            static Metal4FgState s;
+            return s;
+        }
+    }
+
+    void noteFrame(const uint8_t *rgba, uint32_t width, uint32_t height)
+    {
+        auto &s = m4st();
+        if (!rgba || width < 16u || height < 16u)
+        {
+            s.cut = true;
+            return;
+        }
+        constexpr uint32_t kCols = 16u;
+        constexpr uint32_t kRows = 12u;
+        std::vector<float> sig(kCols * kRows, 0.0f);
+        for (uint32_t ry = 0; ry < kRows; ++ry)
+        {
+            const uint32_t y = (ry * 2u + 1u) * height / (kRows * 2u);
+            for (uint32_t rx = 0; rx < kCols; ++rx)
+            {
+                const uint32_t x = (rx * 2u + 1u) * width / (kCols * 2u);
+                const uint8_t *p = rgba + (static_cast<size_t>(y) * width + x) * 4u;
+                sig[ry * kCols + rx] = (0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]) * (1.0f / 255.0f);
+            }
+        }
+        bool isCut = true;
+        if (s.signature.size() == sig.size())
+        {
+            float diff = 0.0f;
+            for (size_t i = 0; i < sig.size(); ++i)
+                diff += std::fabs(sig[i] - s.signature[i]);
+            isCut = (diff / static_cast<float>(sig.size())) > 0.16f;
+        }
+        s.signature = std::move(sig);
+        const double now = GetTime();
+        const double gap = s.hasB ? (now - s.timeB) : 1.0;
+        s.cut = isCut || gap > 0.08 || gap < 0.002;
+        if (s.cut)
+        {
+            s.hasA = false;
+            s.hasB = true;
+            s.timeB = now;
+            s.pairUsable = false;
+        }
+        else
+        {
+            s.timeA = s.timeB;
+            s.timeB = now;
+            s.hasA = s.hasB;
+            s.hasB = true;
+            s.pairUsable = s.hasA && s.hasB && (s.timeB - s.timeA) > 0.004 && (s.timeB - s.timeA) < 0.06;
+        }
+    }
+
+    Texture2D present(const Texture2D &frame, uint32_t width, uint32_t height)
+    {
+        (void)width;
+        (void)height;
+        return frame;
+    }
+
+    void metal4State(bool &outEnabled, bool &outCut, float &outT)
+    {
+        auto &s = m4st();
+        const bool want = ps2x::settings::getBool("video", "frame_generation") &&
+                          GetMonitorRefreshRate(GetCurrentMonitor()) >= 90;
+        outEnabled = want;
+        outCut = s.cut;
+        outT = 1.0f;
+        if (!want)
+        {
+            s.activeNow = false;
+            s.shownRate = 0.0f;
+            s.shownCount = 0;
+            s.shownSince = 0.0;
+            return;
+        }
+
+        const double now = GetTime();
+        if (s.shownSince == 0.0)
+            s.shownSince = now;
+        ++s.shownCount;
+        if (now - s.shownSince >= 0.5)
+        {
+            s.shownRate = static_cast<float>(static_cast<double>(s.shownCount) / (now - s.shownSince));
+            s.shownCount = 0;
+            s.shownSince = now;
+        }
+
+        if (s.pairUsable && !s.cut)
+        {
+            const double dt = std::max(0.004, s.timeB - s.timeA);
+            const double elapsed = now - s.timeB;
+            if (elapsed >= 0.0 && elapsed < dt * 1.5)
+            {
+                outT = std::clamp(static_cast<float>(elapsed / dt), 0.0f, 1.0f);
+                s.activeNow = true;
+                return;
+            }
+        }
+        s.activeNow = false;
+    }
+
+    float shownPerSecond() { return m4st().shownRate; }
+    bool active() { return m4st().activeNow; }
+}
+#else
+
 #include "rlgl.h"
 
 #include <algorithm>
@@ -668,3 +803,4 @@ namespace ps2x::framegen
         return st().activeNow;
     }
 }
+#endif

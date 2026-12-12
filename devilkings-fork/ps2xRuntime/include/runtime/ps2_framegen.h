@@ -20,4 +20,9 @@ namespace ps2x::framegen
     // Pictures shown per second by the window, real and generated (for the performance overlay); 0 when off.
     float shownPerSecond();
     bool active();
+
+#if defined(__APPLE__) && defined(PS2X_HAVE_METAL4)
+    // Native Metal 4 compute frame-generation state for ps2x::metal4::PresentParams.
+    void metal4State(bool &outEnabled, bool &outCut, float &outT);
+#endif
 }
