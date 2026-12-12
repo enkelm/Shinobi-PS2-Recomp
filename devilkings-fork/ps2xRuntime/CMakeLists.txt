@@ -939,6 +939,46 @@ if(WIN32 AND NOT PS2X_IS_VITA)
         target_link_options(ShinobiLauncherClassic PRIVATE /ENTRY:mainCRTStartup)
         target_compile_options(ShinobiLauncherClassic PRIVATE /utf-8)
     endif()
+elseif(APPLE)
+    # LOCAL PATCH (macOS Metal): Native AppKit + WKWebView + PDFKit + GCController ShinobiLauncher.app bundle.
+    add_subdirectory(cmake/libchdr "${CMAKE_CURRENT_BINARY_DIR}/libchdr" EXCLUDE_FROM_ALL)
+
+    set(PS2X_MACOS_LAUNCHER_MM_SOURCES
+        src/launcher/macos/launcher_webview_macos.mm
+        src/launcher/macos/launcher_manual_macos.mm
+        src/launcher/macos/launcher_update_macos.mm
+        src/launcher/macos/launcher_pads_macos.mm
+        src/launcher/macos/launcher_dualsense_macos.mm
+    )
+    add_executable(ShinobiLauncher MACOSX_BUNDLE
+        ${PS2X_MACOS_LAUNCHER_MM_SOURCES}
+        src/launcher/launcher_iso.cpp
+        src/launcher/launcher_settings_map.cpp
+        src/launcher/launcher_ini.cpp
+    )
+    set_source_files_properties(${PS2X_MACOS_LAUNCHER_MM_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "-fobjc-arc"
+        SKIP_PRECOMPILE_HEADERS ON
+    )
+    set_target_properties(ShinobiLauncher PROPERTIES
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/src/launcher/macos/Info.plist.in"
+    )
+    target_compile_features(ShinobiLauncher PRIVATE cxx_std_20)
+    target_include_directories(ShinobiLauncher PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/launcher
+    )
+    target_link_libraries(ShinobiLauncher PRIVATE
+        shinobi-chdr
+        "-framework Foundation"
+        "-framework AppKit"
+        "-framework WebKit"
+        "-framework PDFKit"
+        "-framework CoreGraphics"
+        "-framework ImageIO"
+        "-framework UniformTypeIdentifiers"
+        "-framework GameController"
+        "-framework CoreHaptics"
+    )
 endif()
 
 # LOCAL PATCH (online co-op, 2026-11-29): the online session without the game (two processes on one PC or a LAN).
