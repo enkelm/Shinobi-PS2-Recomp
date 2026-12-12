@@ -150,7 +150,8 @@ void ps2xJukeboxStart(uint8_t *rdram, uint32_t adxt, uint32_t fname)
     // A file chosen again under the same name (the launcher copies over it) is decoded again: its time is in the key.
     std::error_code timeEc;
     const auto written = fs::last_write_time(path, timeEc);
-    const std::string cacheKey = path.generic_string() + "|" + std::to_string(timeEc ? 0 : written.time_since_epoch().count());
+    const std::string cacheKey =
+        path.generic_string() + "|" + std::to_string(timeEc ? 0LL : static_cast<long long>(written.time_since_epoch().count()));
     const auto cached = g_cache.find(cacheKey);
     if (cached != g_cache.end())
     {

@@ -50,9 +50,13 @@
 #include "runtime/ps2_savestate.h"
 #include "ps2_runtime.h"
 #include "runtime/ee_scheduler.h"
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#elif defined(__APPLE__) || defined(__unix__)
+#include <dlfcn.h>
+#endif
 
 namespace
 {
@@ -1737,12 +1741,28 @@ namespace
     {
         static const Zlib z = []() {
             Zlib r;
+#if defined(_WIN32)
             if (HMODULE m = LoadLibraryA("zlib1.dll"))
             {
                 r.compress2 = reinterpret_cast<Zlib::Compress2>(GetProcAddress(m, "compress2"));
                 r.compressBound = reinterpret_cast<Zlib::Bound>(GetProcAddress(m, "compressBound"));
                 r.uncompress = reinterpret_cast<Zlib::Uncompress>(GetProcAddress(m, "uncompress"));
             }
+#elif defined(__APPLE__)
+            if (void *m = dlopen("libz.dylib", RTLD_NOW | RTLD_LOCAL))
+            {
+                r.compress2 = reinterpret_cast<Zlib::Compress2>(dlsym(m, "compress2"));
+                r.compressBound = reinterpret_cast<Zlib::Bound>(dlsym(m, "compressBound"));
+                r.uncompress = reinterpret_cast<Zlib::Uncompress>(dlsym(m, "uncompress"));
+            }
+#elif defined(__unix__)
+            if (void *m = dlopen("libz.so.1", RTLD_NOW | RTLD_LOCAL))
+            {
+                r.compress2 = reinterpret_cast<Zlib::Compress2>(dlsym(m, "compress2"));
+                r.compressBound = reinterpret_cast<Zlib::Bound>(dlsym(m, "compressBound"));
+                r.uncompress = reinterpret_cast<Zlib::Uncompress>(dlsym(m, "uncompress"));
+            }
+#endif
             if (!r.compress2 || !r.compressBound || !r.uncompress)
                 r = Zlib{};
             return r;

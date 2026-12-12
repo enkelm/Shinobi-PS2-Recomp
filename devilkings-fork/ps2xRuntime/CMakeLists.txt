@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(PS2Runtime VERSION 0.1.0 LANGUAGES CXX)
+if(APPLE)
+    project(PS2Runtime VERSION 0.1.0 LANGUAGES C CXX OBJC OBJCXX)
+else()
+    project(PS2Runtime VERSION 0.1.0 LANGUAGES CXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -663,6 +667,34 @@ if(WIN32)
     set(PS2X_WEBVIEW2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/webview2/build/native" CACHE PATH "WebView2 SDK build/native folder")
     set_source_files_properties(src/lib/ps2_ingame_menu.cpp PROPERTIES INCLUDE_DIRECTORIES "${PS2X_WEBVIEW2_DIR}/include")
     target_link_libraries(ps2_runtime PUBLIC "${PS2X_WEBVIEW2_DIR}/x64/WebView2LoaderStatic.lib" version shell32 user32)
+elseif(APPLE)
+    # LOCAL PATCH (macOS Metal): native Apple platform bridges (ARC Objective-C++, no C++ PCH) and PCSX2 Metal GS bridge.
+    set(PS2X_MACOS_OBJCXX_SOURCES
+        src/lib/macos/ps2_net_http_macos.mm
+        src/lib/macos/ps2_dualsense_macos.mm
+        src/lib/macos/ps2_sysstats_macos.mm
+        src/lib/macos/ps2_ingame_menu_macos.mm
+    )
+    target_sources(ps2_runtime PRIVATE
+        ${PS2X_MACOS_OBJCXX_SOURCES}
+        src/lib/gs/gs_pcsx2.cpp
+        src/lib/gs/gs_pgs_pcsx2_only.cpp
+    )
+    set_source_files_properties(${PS2X_MACOS_OBJCXX_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "-fobjc-arc"
+        SKIP_PRECOMPILE_HEADERS ON
+    )
+    target_compile_definitions(ps2_runtime PUBLIC PS2X_HAVE_PGS=1 PS2X_HAVE_PCSX2_GS=1)
+    target_link_libraries(ps2_runtime PUBLIC
+        "-framework Foundation"
+        "-framework AppKit"
+        "-framework Metal"
+        "-framework QuartzCore"
+        "-framework WebKit"
+        "-framework GameController"
+        "-framework CoreHaptics"
+        "-framework Security"
+    )
 endif()
 
 # Vulkan renderer: paraLLEl-GS (the GS emulated in Vulkan compute, LGPL-3.0+), built when

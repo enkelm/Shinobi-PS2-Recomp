@@ -899,6 +899,55 @@ namespace ps2x::sysstats
         SetUnhandledExceptionFilter(reportCrash);
     }
 }
+#elif defined(__APPLE__)
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <pthread.h>
+#include <pthread/qos.h>
+#include <sys/resource.h>
+
+namespace ps2x::macos
+{
+    double metalRecommendedMaxWorkingSetBytes();
+    double metalCurrentAllocatedBytes();
+}
+
+namespace ps2x::sysstats
+{
+    std::string summary()
+    {
+        task_vm_info_data_t vm{};
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+        double ramGb = 0.0;
+        if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &count) == KERN_SUCCESS)
+            ramGb = static_cast<double>(vm.phys_footprint) / (1024.0 * 1024.0 * 1024.0);
+        const double vramGb = ps2x::macos::metalCurrentAllocatedBytes() / (1024.0 * 1024.0 * 1024.0);
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "RAM %.2f GB | Metal %.2f GB", ramGb, vramGb);
+        return std::string(buf);
+    }
+    void startProfiler(const char *, unsigned long) {}
+    void startProfilerForCurrentThread(const char *) {}
+    void initHostTiming() {}
+    void raiseCurrentThreadPriority(const char *)
+    {
+        if (const char *v = std::getenv("PS2X_THREAD_PRIORITY"); v && v[0] == '0')
+            return;
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+    void startAsyncStderr() {}
+    void installCrashReporter() {}
+    void noteFrameShown() {}
+    std::string symbolName(unsigned long long address)
+    {
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<const void *>(static_cast<uintptr_t>(address)), &info) && info.dli_sname)
+            return std::string(info.dli_sname);
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "0x%llx", address);
+        return std::string(buf);
+    }
+}
 #else
 namespace ps2x::sysstats
 {
@@ -920,6 +969,8 @@ double ps2x::sysstats::dedicatedVramBytes()
 #if defined(_WIN32)
     processVramBytes(); // finds the adapter once
     return static_cast<double>(g_dedicatedVram);
+#elif defined(__APPLE__)
+    return ps2x::macos::metalRecommendedMaxWorkingSetBytes();
 #else
     return 0.0;
 #endif

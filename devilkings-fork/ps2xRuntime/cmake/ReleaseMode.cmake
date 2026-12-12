@@ -66,6 +66,13 @@ function(EnableFastReleaseMode TargetName)
                 >
             )
         endif()
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(${TargetName} PRIVATE
+            $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:
+                -O3
+                $<$<BOOL:${PS2X_DETERMINISTIC_FP}>:-ffp-contract=off>
+            >
+        )
     endif()
 
     if(IPO_SUPPORTED AND PS2X_ENABLE_LTO)

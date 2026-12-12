@@ -21,6 +21,16 @@
 #include <mferror.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#elif defined(PS2X_HAS_FFMPEG) && PS2X_HAS_FFMPEG
+extern "C"
+{
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/imgutils.h>
+#include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
+}
 #endif
 
 namespace ps2x::intro
@@ -311,6 +321,242 @@ namespace ps2x::intro
             while (!impl.ready.empty() && impl.ready.front().time <= time)
             {
                 // The caller's previous buffer (or a skipped picture's) goes back to the worker to be refilled.
+                rgba.swap(impl.ready.front().rgba);
+                if (impl.ready.front().rgba.capacity() != 0u && impl.spare.size() < 4u)
+                    impl.spare.push_back(std::move(impl.ready.front().rgba));
+                impl.ready.pop_front();
+                got = true;
+            }
+            finished = impl.ended && impl.ready.empty();
+        }
+        if (got)
+            impl.cv.notify_all();
+        return got;
+    }
+#elif defined(PS2X_HAS_FFMPEG) && PS2X_HAS_FFMPEG
+    struct Video::Impl
+    {
+        struct Picture
+        {
+            double time = 0.0;
+            std::vector<uint8_t> rgba;
+        };
+
+        AVFormatContext *fmt = nullptr;
+        AVCodecContext *vctx = nullptr;
+        SwsContext *sws = nullptr;
+        int videoStream = -1;
+        uint32_t width = 0, height = 0;
+        double timeBase = 0.0;
+        std::thread worker;
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::deque<Picture> ready;
+        std::vector<std::vector<uint8_t>> spare;
+        bool stop = false;
+        bool ended = false;
+
+        void run()
+        {
+            AVPacket *pkt = av_packet_alloc();
+            AVFrame *frame = av_frame_alloc();
+            for (;;)
+            {
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    cv.wait(lock, [&] { return stop || ready.size() < 4u; });
+                    if (stop)
+                        break;
+                }
+                int ret = av_read_frame(fmt, pkt);
+                if (ret < 0)
+                {
+                    avcodec_send_packet(vctx, nullptr);
+                    while (avcodec_receive_frame(vctx, frame) == 0)
+                        pushFrame(frame);
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ended = true;
+                    break;
+                }
+                if (pkt->stream_index == videoStream)
+                {
+                    if (avcodec_send_packet(vctx, pkt) == 0)
+                    {
+                        while (avcodec_receive_frame(vctx, frame) == 0)
+                            pushFrame(frame);
+                    }
+                }
+                av_packet_unref(pkt);
+            }
+            av_frame_free(&frame);
+            av_packet_free(&pkt);
+        }
+
+        void pushFrame(AVFrame *frame)
+        {
+            Picture pic;
+            const int64_t pts = frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : 0;
+            pic.time = static_cast<double>(pts) * timeBase;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!spare.empty())
+                {
+                    pic.rgba.swap(spare.back());
+                    spare.pop_back();
+                }
+            }
+            pic.rgba.resize(static_cast<size_t>(width) * height * 4u);
+            uint8_t *dstData[4] = {pic.rgba.data(), nullptr, nullptr, nullptr};
+            int dstLinesize[4] = {static_cast<int>(width * 4u), 0, 0, 0};
+            sws_scale(sws, frame->data, frame->linesize, 0, static_cast<int>(height), dstData, dstLinesize);
+            std::lock_guard<std::mutex> lock(mutex);
+            ready.push_back(std::move(pic));
+        }
+    };
+
+    Video::~Video()
+    {
+        if (m_impl)
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_impl->mutex);
+                m_impl->stop = true;
+            }
+            m_impl->cv.notify_all();
+            if (m_impl->worker.joinable())
+                m_impl->worker.join();
+            if (m_impl->sws)
+                sws_freeContext(m_impl->sws);
+            if (m_impl->vctx)
+                avcodec_free_context(&m_impl->vctx);
+            if (m_impl->fmt)
+                avformat_close_input(&m_impl->fmt);
+        }
+    }
+
+    std::unique_ptr<Video> Video::open(const std::string &path, bool withAudio)
+    {
+        AVFormatContext *fmt = nullptr;
+        if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0)
+        {
+            std::fprintf(stderr, "[intro] cannot open %s\n", path.c_str());
+            return nullptr;
+        }
+        if (avformat_find_stream_info(fmt, nullptr) < 0)
+        {
+            avformat_close_input(&fmt);
+            return nullptr;
+        }
+        const int vIdx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        if (vIdx < 0)
+        {
+            avformat_close_input(&fmt);
+            return nullptr;
+        }
+        const AVCodec *vCodec = avcodec_find_decoder(fmt->streams[vIdx]->codecpar->codec_id);
+        if (!vCodec)
+        {
+            avformat_close_input(&fmt);
+            return nullptr;
+        }
+        AVCodecContext *vctx = avcodec_alloc_context3(vCodec);
+        if (!vctx || avcodec_parameters_to_context(vctx, fmt->streams[vIdx]->codecpar) < 0 ||
+            avcodec_open2(vctx, vCodec, nullptr) < 0)
+        {
+            if (vctx)
+                avcodec_free_context(&vctx);
+            avformat_close_input(&fmt);
+            return nullptr;
+        }
+        if (vctx->width <= 0 || vctx->height <= 0)
+        {
+            avcodec_free_context(&vctx);
+            avformat_close_input(&fmt);
+            return nullptr;
+        }
+
+        std::unique_ptr<Video> video(new Video());
+        video->m_impl = std::make_unique<Impl>();
+        Impl &impl = *video->m_impl;
+        impl.fmt = fmt;
+        impl.vctx = vctx;
+        impl.videoStream = vIdx;
+        impl.width = video->m_width = static_cast<uint32_t>(vctx->width);
+        impl.height = video->m_height = static_cast<uint32_t>(vctx->height);
+        impl.timeBase = av_q2d(fmt->streams[vIdx]->time_base);
+        impl.sws = sws_getContext(vctx->width, vctx->height, vctx->pix_fmt, vctx->width, vctx->height,
+                                  AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (fmt->duration != AV_NOPTS_VALUE)
+            video->m_seconds = static_cast<double>(fmt->duration) / static_cast<double>(AV_TIME_BASE);
+
+        if (withAudio)
+        {
+            AVFormatContext *afmt = nullptr;
+            if (avformat_open_input(&afmt, path.c_str(), nullptr, nullptr) == 0 &&
+                avformat_find_stream_info(afmt, nullptr) >= 0)
+            {
+                const int aIdx = av_find_best_stream(afmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+                if (aIdx >= 0)
+                {
+                    const AVCodec *aCodec = avcodec_find_decoder(afmt->streams[aIdx]->codecpar->codec_id);
+                    AVCodecContext *actx = aCodec ? avcodec_alloc_context3(aCodec) : nullptr;
+                    if (actx && avcodec_parameters_to_context(actx, afmt->streams[aIdx]->codecpar) >= 0 &&
+                        avcodec_open2(actx, aCodec, nullptr) >= 0)
+                    {
+                        SwrContext *swr = nullptr;
+                        AVChannelLayout outLayout = AV_CHANNEL_LAYOUT_STEREO;
+                        if (swr_alloc_set_opts2(&swr, &outLayout, AV_SAMPLE_FMT_S16, 48000, &actx->ch_layout,
+                                                actx->sample_fmt, actx->sample_rate, 0, nullptr) == 0 &&
+                            swr_init(swr) == 0)
+                        {
+                            AVPacket *pkt = av_packet_alloc();
+                            AVFrame *frame = av_frame_alloc();
+                            while (av_read_frame(afmt, pkt) >= 0)
+                            {
+                                if (pkt->stream_index == aIdx && avcodec_send_packet(actx, pkt) == 0)
+                                {
+                                    while (avcodec_receive_frame(actx, frame) == 0)
+                                    {
+                                        const int maxOut = swr_get_out_samples(swr, frame->nb_samples);
+                                        std::vector<int16_t> pcm(static_cast<size_t>(std::max(maxOut, 1)) * 2u);
+                                        uint8_t *outPtr[1] = {reinterpret_cast<uint8_t *>(pcm.data())};
+                                        const int got = swr_convert(swr, outPtr, maxOut,
+                                                                    const_cast<const uint8_t **>(frame->extended_data),
+                                                                    frame->nb_samples);
+                                        if (got > 0)
+                                            video->m_audio.insert(video->m_audio.end(), pcm.begin(),
+                                                                  pcm.begin() + static_cast<size_t>(got) * 2u);
+                                    }
+                                }
+                                av_packet_unref(pkt);
+                            }
+                            av_frame_free(&frame);
+                            av_packet_free(&pkt);
+                            swr_free(&swr);
+                        }
+                    }
+                    if (actx)
+                        avcodec_free_context(&actx);
+                }
+            }
+            if (afmt)
+                avformat_close_input(&afmt);
+        }
+
+        std::fprintf(stderr, "[intro] %s (FFmpeg): %ux%u, %.1f s, sound %.1f s\n", path.c_str(), impl.width, impl.height,
+                     video->m_seconds, static_cast<double>(video->m_audio.size()) / 2.0 / 48000.0);
+        impl.worker = std::thread([&impl]() { impl.run(); });
+        return video;
+    }
+
+    bool Video::pictureAt(double time, std::vector<uint8_t> &rgba, bool &finished)
+    {
+        Impl &impl = *m_impl;
+        bool got = false;
+        {
+            std::lock_guard<std::mutex> lock(impl.mutex);
+            while (!impl.ready.empty() && impl.ready.front().time <= time)
+            {
                 rgba.swap(impl.ready.front().rgba);
                 if (impl.ready.front().rgba.capacity() != 0u && impl.spare.size() < 4u)
                     impl.spare.push_back(std::move(impl.ready.front().rgba));

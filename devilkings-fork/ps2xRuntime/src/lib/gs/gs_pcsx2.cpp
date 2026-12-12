@@ -41,9 +41,32 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+static inline void ps2xSetEnv(const char *k, const char *v) { _putenv_s(k, v ? v : ""); }
+#elif defined(__APPLE__)
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+static inline void ps2xSetEnv(const char *k, const char *v)
+{
+    if (v && v[0])
+        setenv(k, v, 1);
+    else
+        unsetenv(k);
+}
+namespace ps2x::macos
+{
+    void maxDisplayPixelSize(uint32_t &outW, uint32_t &outH);
+}
+#else
+static inline void ps2xSetEnv(const char *k, const char *v)
+{
+    if (v && v[0])
+        setenv(k, v, 1);
+    else
+        unsetenv(k);
+}
+#endif
 // LOCAL PATCH (performance): read once - std::getenv scans the whole environment each call
 static bool ps2xEnvOn_PS2X_SPLIT_KICKLOG() { static const bool on = std::getenv("PS2X_SPLIT_KICKLOG") != nullptr; return on; }
-#endif
 
 bool ps2xResultsScreenActive(); // ps2_estimate_trace.cpp (LOCAL PATCH: results screen depth fix)
 
@@ -461,6 +484,62 @@ namespace ps2x::pcsx2gs
                 reinterpret_cast<decltype(api.restoreLocalMemory)>(get("rrv_pcsx2_gs_bridge_restore_local_memory"));
             return api.version && api.create && api.destroy && api.submit && api.vsync && api.snapshot;
         }
+#elif defined(__APPLE__)
+        bool loadApi(Api &api, std::string &dllPath)
+        {
+            const char *override_ = std::getenv("PS2X_PCSX2_BRIDGE");
+            if (override_ && *override_)
+                dllPath = override_;
+            else
+            {
+                char exe[4096] = {};
+                uint32_t size = sizeof(exe);
+                std::string dir;
+                if (_NSGetExecutablePath(exe, &size) == 0)
+                {
+                    dir = exe;
+                    const size_t slash = dir.find_last_of('/');
+                    dir = (slash == std::string::npos) ? std::string() : dir.substr(0, slash + 1u);
+                }
+                const std::string candidates[] = {
+                    dir + "pcsx2-gs-bridge/librrv-pcsx2-gs-bridge.dylib",
+                    dir + "../Frameworks/librrv-pcsx2-gs-bridge.dylib",
+                    "pcsx2-gs-bridge/librrv-pcsx2-gs-bridge.dylib",
+                    "../pcsx2-gs-bridge/librrv-pcsx2-gs-bridge.dylib",
+                };
+                dllPath = candidates[0];
+                std::error_code ec;
+                for (const auto &c : candidates)
+                {
+                    if (std::filesystem::exists(c, ec))
+                    {
+                        dllPath = c;
+                        break;
+                    }
+                }
+            }
+            void *module = dlopen(dllPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (!module)
+            {
+                std::fprintf(stderr, "[pcsx2gs] dlopen(%s) failed: %s\n", dllPath.c_str(), dlerror());
+                return false;
+            }
+            const auto get = [&](const char *name) { return dlsym(module, name); };
+            api.version = reinterpret_cast<decltype(api.version)>(get("rrv_pcsx2_gs_bridge_version"));
+            api.create = reinterpret_cast<decltype(api.create)>(get("rrv_pcsx2_gs_bridge_create"));
+            api.destroy = reinterpret_cast<decltype(api.destroy)>(get("rrv_pcsx2_gs_bridge_destroy"));
+            api.submit = reinterpret_cast<decltype(api.submit)>(get("rrv_pcsx2_gs_bridge_submit"));
+            api.vsync = reinterpret_cast<decltype(api.vsync)>(get("rrv_pcsx2_gs_bridge_vsync"));
+            api.snapshot = reinterpret_cast<decltype(api.snapshot)>(get("rrv_pcsx2_gs_bridge_snapshot"));
+            api.resetGs = reinterpret_cast<decltype(api.resetGs)>(get("rrv_pcsx2_gs_bridge_reset_gs"));
+            api.updateOptions = reinterpret_cast<decltype(api.updateOptions)>(get("rrv_pcsx2_gs_bridge_update_options"));
+            api.readLocalMemory = reinterpret_cast<decltype(api.readLocalMemory)>(get("rrv_pcsx2_gs_bridge_read_local_memory"));
+            api.snapshotLocalMemory =
+                reinterpret_cast<decltype(api.snapshotLocalMemory)>(get("rrv_pcsx2_gs_bridge_snapshot_local_memory"));
+            api.restoreLocalMemory =
+                reinterpret_cast<decltype(api.restoreLocalMemory)>(get("rrv_pcsx2_gs_bridge_restore_local_memory"));
+            return api.version && api.create && api.destroy && api.submit && api.vsync && api.snapshot;
+        }
 #else
         bool loadApi(Api &, std::string &) { return false; }
 #endif
@@ -472,7 +551,7 @@ namespace ps2x::pcsx2gs
             if (s.failed)
                 return false;
             s.failed = true;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
             {
                 // The bridge ships Fukami's Ridge Racer V hardware profile (texture-inside-RT, CPU sprite render, GPU
                 // palette conversion). PCSX2's own game database lists Shinobi (SLUS-20459) with no fixes at all, so
@@ -495,7 +574,7 @@ namespace ps2x::pcsx2gs
                                                  {"RRV_PCSX2_GS_FULL_NATIVE_SCALING", "1"}};
                     for (const auto &kv : defaults)
                         if (!std::getenv(kv[0]))
-                            _putenv_s(kv[0], kv[1]);
+                            ps2xSetEnv(kv[0], kv[1]);
                     std::fprintf(stderr, "[effects] RR5 DoF fix %s, large-ST mode %s, native scaling %s, half-pixel offset %s, "
                                          "round sprite %s, sprite filter %s, mipmapping %s\n",
                                  std::getenv("RRV_PCSX2_GS_FULL_DOF_NATIVE"), std::getenv("RRV_PCSX2_GS_FULL_LARGE_ST"),
@@ -520,11 +599,11 @@ namespace ps2x::pcsx2gs
                     const int safe = vramSafeScale(scale);
                     if (safe != scale)
                     {
-                        _putenv_s("RRV_PCSX2_GS_FULL_SCALE", std::to_string(safe).c_str());
+                        ps2xSetEnv("RRV_PCSX2_GS_FULL_SCALE", std::to_string(safe).c_str());
                     }
                     s.fullFrameScale = safe;
                     if (!std::getenv("RRV_PCSX2_GS_FULL_SCALE"))
-                        _putenv_s("RRV_PCSX2_GS_FULL_SCALE", std::to_string(scale).c_str());
+                        ps2xSetEnv("RRV_PCSX2_GS_FULL_SCALE", std::to_string(scale).c_str());
                 }
                 else if (!std::getenv("RRV_PCSX2_GS_INTERLACE"))
                 {
@@ -552,7 +631,7 @@ namespace ps2x::pcsx2gs
                     if (value >= 0)
                     {
                         const char digit[2] = {static_cast<char>('0' + value), '\0'};
-                        _putenv_s("RRV_PCSX2_GS_INTERLACE", digit);
+                        ps2xSetEnv("RRV_PCSX2_GS_INTERLACE", digit);
                     }
                 }
             }
@@ -561,10 +640,10 @@ namespace ps2x::pcsx2gs
             // (the game runs in game/, so ../textures): textures/SLUS-20459/replacements/*.png. [video] hd_textures loads
             // them (on: without a pack nothing changes), [video] dump_textures saves every texture the game uses to
             // textures/SLUS-20459/dumps for pack makers. Environment variables set by hand win.
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
             {
                 if (!std::getenv("RRV_PCSX2_GS_TEXTURE_SERIAL"))
-                    _putenv_s("RRV_PCSX2_GS_TEXTURE_SERIAL", "SLUS-20459");
+                    ps2xSetEnv("RRV_PCSX2_GS_TEXTURE_SERIAL", "SLUS-20459");
                 // LOCAL PATCH: PCSX2's shader / pipeline caches in game/shadercache (the game runs in game/), not in
                 // Documents/PCSX2/cache, which a real PCSX2 install shares and keeps replacing.
                 if (!std::getenv("RRV_PCSX2_GS_CACHE_DIR"))
@@ -574,8 +653,8 @@ namespace ps2x::pcsx2gs
                     if (!cacheEc)
                     {
                         const std::u8string utf8 = cacheDir.u8string();
-                        _putenv_s("RRV_PCSX2_GS_CACHE_DIR",
-                                  std::string(reinterpret_cast<const char *>(utf8.data()), utf8.size()).c_str());
+                        ps2xSetEnv("RRV_PCSX2_GS_CACHE_DIR",
+                                   std::string(reinterpret_cast<const char *>(utf8.data()), utf8.size()).c_str());
                     }
                 }
                 if (!std::getenv("RRV_PCSX2_GS_TEXTURES_DIR"))
@@ -587,20 +666,20 @@ namespace ps2x::pcsx2gs
                         // UTF-8, as PCSX2 reads paths (path::string() would throw for a folder name outside the PC's
                         // code page, e.g. Japanese or accented letters, and crash the game at start-up).
                         const std::u8string utf8 = dir.u8string();
-                        _putenv_s("RRV_PCSX2_GS_TEXTURES_DIR",
-                                  std::string(reinterpret_cast<const char *>(utf8.data()), utf8.size()).c_str());
+                        ps2xSetEnv("RRV_PCSX2_GS_TEXTURES_DIR",
+                                   std::string(reinterpret_cast<const char *>(utf8.data()), utf8.size()).c_str());
                     }
                 }
                 if (!std::getenv("RRV_PCSX2_GS_TEXTURE_REPLACE"))
-                    _putenv_s("RRV_PCSX2_GS_TEXTURE_REPLACE", ps2x::settings::getBool("video", "hd_textures") ? "1" : "0");
+                    ps2xSetEnv("RRV_PCSX2_GS_TEXTURE_REPLACE", ps2x::settings::getBool("video", "hd_textures") ? "1" : "0");
                 if (!std::getenv("RRV_PCSX2_GS_TEXTURE_DUMP"))
-                    _putenv_s("RRV_PCSX2_GS_TEXTURE_DUMP", ps2x::settings::getBool("video", "dump_textures") ? "1" : "0");
+                    ps2xSetEnv("RRV_PCSX2_GS_TEXTURE_DUMP", ps2x::settings::getBool("video", "dump_textures") ? "1" : "0");
                 const char *folder = std::getenv("RRV_PCSX2_GS_TEXTURES_DIR");
                 std::fprintf(stderr, "[textures] folder %s, HD packs %s, saving %s\n", folder ? folder : "(none)",
                              std::getenv("RRV_PCSX2_GS_TEXTURE_REPLACE"), std::getenv("RRV_PCSX2_GS_TEXTURE_DUMP"));
             }
 #endif
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
             // LOCAL PATCH (4K/8K): the picture brought back from the graphics card each frame is capped at the largest
             // screen's real resolution (shape kept). Above that the window can only shrink it again, and at 6x/12x the
             // full-size copy (41 / 165 MB a frame) was what dropped 4K/8K to a few frames a second.
@@ -611,7 +690,8 @@ namespace ps2x::pcsx2gs
                 std::string cap = forced ? forced : "";
                 if (cap.empty())
                 {
-                    DWORD maxW = 0, maxH = 0;
+                    uint32_t maxW = 0, maxH = 0;
+#if defined(_WIN32)
                     DISPLAY_DEVICEA dd{};
                     dd.cb = sizeof(dd);
                     for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i, dd.cb = sizeof(dd))
@@ -622,16 +702,19 @@ namespace ps2x::pcsx2gs
                         dm.dmSize = sizeof(dm);
                         if (EnumDisplaySettingsA(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm))
                         {
-                            maxW = std::max(maxW, dm.dmPelsWidth);
-                            maxH = std::max(maxH, dm.dmPelsHeight);
+                            maxW = std::max<uint32_t>(maxW, dm.dmPelsWidth);
+                            maxH = std::max<uint32_t>(maxH, dm.dmPelsHeight);
                         }
                     }
+#elif defined(__APPLE__)
+                    ps2x::macos::maxDisplayPixelSize(maxW, maxH);
+#endif
                     if (maxW >= 640 && maxH >= 360)
                         cap = std::to_string(maxW) + "x" + std::to_string(maxH);
                 }
                 if (!cap.empty() && cap != "0")
                 {
-                    _putenv_s("RRV_PCSX2_GS_SNAPSHOT_MAX", cap.c_str());
+                    ps2xSetEnv("RRV_PCSX2_GS_SNAPSHOT_MAX", cap.c_str());
                     std::fprintf(stderr, "[pcsx2gs] per-frame picture capped at %s (screen size)\n", cap.c_str());
                 }
             }
@@ -651,11 +734,19 @@ namespace ps2x::pcsx2gs
                                                           : RRV_PCSX2_GS_RENDER_MODE_FIELD;      // the game sends fields
             config.presentation_mode = RRV_PCSX2_GS_PRESENTATION_LEGACY_CPU_SNAPSHOT;
             const char *kind = std::getenv("PS2X_PCSX2_RENDERER");
+#if defined(__APPLE__)
+            config.renderer_kind = RRV_PCSX2_GS_RENDERER_METAL;
+            if (kind && std::strcmp(kind, "software") == 0)
+                config.renderer_kind = RRV_PCSX2_GS_RENDERER_SOFTWARE;
+            else if (kind && std::strcmp(kind, "auto") == 0)
+                config.renderer_kind = RRV_PCSX2_GS_RENDERER_AUTO;
+#else
             config.renderer_kind = RRV_PCSX2_GS_RENDERER_D3D11;
             if (kind && std::strcmp(kind, "vulkan") == 0)
                 config.renderer_kind = RRV_PCSX2_GS_RENDERER_VULKAN;
             else if (kind && std::strcmp(kind, "software") == 0)
                 config.renderer_kind = RRV_PCSX2_GS_RENDERER_SOFTWARE;
+#endif
 
             RrvPcsx2GsBridgeCapabilities caps{};
             caps.struct_size = sizeof(caps);
@@ -665,9 +756,7 @@ namespace ps2x::pcsx2gs
             {
                 // The renderer only takes whole frames: ask again in that mode (which refuses a deinterlace setting).
                 config.gs_render_mode = RRV_PCSX2_GS_RENDER_MODE_FULL_FRAME;
-#ifdef _WIN32
-                _putenv_s("RRV_PCSX2_GS_INTERLACE", "");
-#endif
+                ps2xSetEnv("RRV_PCSX2_GS_INTERLACE", "");
                 error[0] = '\0';
                 s.bridge = s.api.create(&config, &caps, error, sizeof(error));
             }
@@ -1647,13 +1736,13 @@ namespace ps2x::pcsx2gs
         // started with stays in RRV_PCSX2_GS_FULL_SCALE.
         const std::string scale = ps2x::settings::get("video", "render_scale");
         const std::string aniso = ps2x::settings::get("video", "anisotropic");
-        _putenv_s("RRV_PCSX2_GS_ANISO", aniso == "off" ? "0" : aniso.c_str());
-        _putenv_s("RRV_PCSX2_GS_TEXTURE_FILTER", ps2x::settings::get("video", "texture_filter") == "bilinear" ? "bilinear" : "ps2");
-        _putenv_s("RRV_PCSX2_GS_FULL_HWAA1", ps2x::settings::getBool("video", "edge_aa") ? "1" : "0");
+        ps2xSetEnv("RRV_PCSX2_GS_ANISO", aniso == "off" ? "0" : aniso.c_str());
+        ps2xSetEnv("RRV_PCSX2_GS_TEXTURE_FILTER", ps2x::settings::get("video", "texture_filter") == "bilinear" ? "bilinear" : "ps2");
+        ps2xSetEnv("RRV_PCSX2_GS_FULL_HWAA1", ps2x::settings::getBool("video", "edge_aa") ? "1" : "0");
         const std::string blending = ps2x::settings::get("video", "blending");
-        _putenv_s("RRV_PCSX2_GS_BLENDING", blending == "minimum" ? "0" : blending == "medium" ? "2" : blending == "high" ? "3" : "1");
-        _putenv_s("RRV_PCSX2_GS_DITHERING", ps2x::settings::get("video", "dithering") == "off" ? "0" : "2");
-        _putenv_s("RRV_PCSX2_GS_TEXTURE_REPLACE", ps2x::settings::getBool("video", "hd_textures") ? "1" : "0"); // Shift+F5
+        ps2xSetEnv("RRV_PCSX2_GS_BLENDING", blending == "minimum" ? "0" : blending == "medium" ? "2" : blending == "high" ? "3" : "1");
+        ps2xSetEnv("RRV_PCSX2_GS_DITHERING", ps2x::settings::get("video", "dithering") == "off" ? "0" : "2");
+        ps2xSetEnv("RRV_PCSX2_GS_TEXTURE_REPLACE", ps2x::settings::getBool("video", "hd_textures") ? "1" : "0"); // Shift+F5
         Job job;
         job.kind = Job::UpdateOptions;
         std::unique_lock<std::mutex> q(s.qMutex);

@@ -3,6 +3,7 @@
 // footstep is felt in the left grip and a right one in the right grip. Over Bluetooth there is no such device and the
 // rumble emulation in ps2_dualsense.cpp is used instead.
 
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -310,3 +311,4 @@ void ps2xHapticRenderStereo(float *lr, unsigned frames, double rate)
             lr[i * 2u + 1u] += s * v.right;
         }
 }
+#endif

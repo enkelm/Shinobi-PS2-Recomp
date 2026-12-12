@@ -2854,7 +2854,11 @@ void PS2Memory::syncVif1()
                 addWaitByAddress(address, ns);
             }
         }
+#if defined(_MSC_VER)
     } waitTally{waitStart, reinterpret_cast<uintptr_t>(_ReturnAddress()), syncAddress, owner};
+#else
+    } waitTally{waitStart, reinterpret_cast<uintptr_t>(__builtin_return_address(0)), syncAddress, owner};
+#endif
     {
         std::unique_lock<std::mutex> lock(m_vif1Mutex);
         auto done = [this, queued]() { return m_vif1Stop || m_vif1Finished >= queued; };

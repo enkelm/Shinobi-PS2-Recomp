@@ -3,7 +3,7 @@
 ## Current state
 
 - **Branch:** `macos-metal` on `enkelm/Shinobi-PS2-Recomp` (`upstream` -> `TheRealAfsan/Shinobi-PS2-Recomp`)
-- **Phase:** Discovery complete; awaiting rendering architecture confirmation before `porting-plan-goal` (Goal 1)
+- **Phase:** M1 complete (`ps2_recomp`, `ps2_analyzer`, `ps2_iop`, `ps2_runtime`, `ps2x_tests` all build and link on macOS ARM64; 419/459 `ps2x_tests` and 3/4 `ps2xIOP` tests pass); starting M2 (PCSX2 2.8.2 native Metal GS bridge `.dylib` + `.metallib`)
 - **Host:** Apple Silicon (`arm64`), macOS 27.2, Xcode 27 / Clang 21.0.0, CMake 4.5.1, `gpucapture` and `gpudebug` available
 - **Disc image:** Not yet placed in `~/Downloads` (sandbox also needs permission or copy into workspace when ready)
 

@@ -8,7 +8,11 @@
 
 #include <algorithm>
 #include <cfenv>
+#if defined(USE_SSE2NEON)
+#include "sse2neon.h"
+#else
 #include <xmmintrin.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <cmath>

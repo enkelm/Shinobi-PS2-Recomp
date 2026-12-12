@@ -92,7 +92,11 @@ namespace launcher
         const auto b = [](bool x) { return x ? "true" : "false"; };
         std::ostringstream js;
         js << "settings:{res:" << jsonString(res)
+#if defined(__APPLE__)
+           << ",renderer:" << jsonString(get("video", "pcsx2_renderer", "metal") == "software" ? "Software" : "Metal")
+#else
            << ",renderer:" << jsonString(get("video", "pcsx2_renderer", "d3d11") == "vulkan" ? "Vulkan" : "D3D11")
+#endif
            << ",fps:" << jsonString(fps == "unlocked" ? "Unlocked" : (fps == "30" || fps == "50") ? fps : "60")
            << ",ws:" << b(ws) << ",wsShape:" << jsonString(shape) << ",vsync:" << b(truthy(get("video", "vsync", "true")))
            << ",tex:" << tex << ",fx:" << fx << ",aa:" << jsonString(aa)
@@ -191,7 +195,11 @@ namespace launcher
         set("video", "render_scale", res == "Native" ? "1" : res == "1080p" ? "3" : res == "1440p" ? "4" : res == "4K" ? "6" : res == "8K" ? "12" : "2");
         // LOCAL PATCH: the Mod Menu switch that offers 8K in the Resolution list.
         set("video", "allow_8k", b(get("mod.k8", "0") == "1"));
+#if defined(__APPLE__)
+        set("video", "pcsx2_renderer", get("renderer", "Metal") == "Software" ? "software" : "metal");
+#else
         set("video", "pcsx2_renderer", get("renderer", "D3D11") == "Vulkan" ? "vulkan" : "d3d11");
+#endif
         const std::string shape = get("wsShape", "16:9");
         set("video", "aspect", get("ws", "0") == "1" ? (shape == "Auto" ? std::string("auto") : shape) : std::string("4:3"));
         set("video", "vsync", b(get("vsync", "1") == "1"));

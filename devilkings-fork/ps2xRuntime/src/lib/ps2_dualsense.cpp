@@ -12,6 +12,7 @@
 //
 // Settings: [input] haptics (on/off), haptic_strength (0..100), trigger_resistance (on/off). All live.
 
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -534,3 +535,4 @@ void ps2xDualSenseShutdown()
     if (g_running.exchange(false) && g_thread.joinable())
         g_thread.join();
 }
+#endif

@@ -5,7 +5,11 @@
 #include "common/Pcsx2Types.h"
 #include "GS/MultiISA.h"
 
+#if defined(USE_SSE2NEON)
+#include "sse2neon.h"
+#else
 #include <immintrin.h>
+#endif
 
 #ifndef _M_SSE
 #define _M_SSE 0x401

@@ -470,6 +470,8 @@ namespace ps2x::ingame
         std::fprintf(stderr, "[menu] restarting the game\n");
         return true;
     }
+#elif defined(__APPLE__)
+    // Implemented natively via WKWebView in src/lib/macos/ps2_ingame_menu_macos.mm.
 #else
     void open(void *) {}
     void close() {}

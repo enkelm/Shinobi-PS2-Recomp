@@ -30,7 +30,7 @@ using uint = unsigned int;
 #define __noinline __declspec(noinline)
 #else
 #ifndef __forceinline
-#define __forceinline inline __attribute__((always_inline))
+#define __forceinline __attribute__((always_inline))
 #endif
 #define __fi __forceinline
 #define __ri

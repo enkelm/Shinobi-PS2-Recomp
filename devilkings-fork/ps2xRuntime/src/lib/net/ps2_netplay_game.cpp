@@ -282,7 +282,11 @@ void ps2xNetKeepRoomForRestart()
 {
     if (!g_room.empty() && !g_roomToken.empty())
     {
+#if defined(_WIN32)
         _putenv_s("PS2X_NET_KEEP_ROOM", (g_room + ":" + g_roomToken).c_str());
+#else
+        setenv("PS2X_NET_KEEP_ROOM", (g_room + ":" + g_roomToken).c_str(), 1);
+#endif
         std::fprintf(stderr, "[net] restart: room %s goes to the restarted game\n", g_room.c_str());
     }
 }

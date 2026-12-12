@@ -467,10 +467,18 @@ namespace ps2x::savestate
         const auto when = std::filesystem::last_write_time(slotPath(slot), ec);
         if (ec)
             return {};
+#if defined(_WIN32)
         const std::time_t t = std::chrono::system_clock::to_time_t(
             std::chrono::clock_cast<std::chrono::system_clock>(when));
         std::tm local{};
         localtime_s(&local, &t);
+#else
+        const auto sysWhen = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+            when - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
+        const std::time_t t = std::chrono::system_clock::to_time_t(sysWhen);
+        std::tm local{};
+        localtime_r(&t, &local);
+#endif
         char text[32];
         std::strftime(text, sizeof(text), "%d %b %H:%M", &local);
         return text[0] == '0' ? std::string(text + 1) : std::string(text);

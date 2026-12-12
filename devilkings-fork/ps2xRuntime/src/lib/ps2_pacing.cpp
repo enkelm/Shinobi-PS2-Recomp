@@ -9,6 +9,9 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach_time.h>
+#include <time.h>
 #endif
 
 #include <cstdint>
@@ -71,6 +74,56 @@ void ps2xPaceFrame(int fps)
         if (now.QuadPart >= s_next)
             break;
         YieldProcessor();
+    }
+#elif defined(__APPLE__)
+    static mach_timebase_info_data_t s_tb = [] {
+        mach_timebase_info_data_t info{};
+        mach_timebase_info(&info);
+        return info;
+    }();
+    auto nowNs = []() -> int64_t {
+        const uint64_t t = mach_absolute_time();
+        return static_cast<int64_t>((__uint128_t(t) * s_tb.numer) / s_tb.denom);
+    };
+    static int64_t s_nextNs = 0;
+    static int s_lastFps = 0;
+    if (fps <= 0)
+    {
+        s_nextNs = 0;
+        return;
+    }
+    const int64_t now = nowNs();
+    const int64_t period = 1000000000LL / fps;
+    if (fps != s_lastFps || s_nextNs == 0)
+    {
+        s_lastFps = fps;
+        s_nextNs = now;
+        return;
+    }
+    s_nextNs += period;
+    if (now >= s_nextNs)
+    {
+        if (now - s_nextNs > period / 4)
+            s_nextNs = now;
+        return;
+    }
+    const int64_t remaining = s_nextNs - now;
+    constexpr int64_t kSpinNs = 500000; // spin the final 0.5 ms
+    if (remaining > kSpinNs)
+    {
+        const int64_t sleepNs = remaining - kSpinNs;
+        timespec req{};
+        req.tv_sec = static_cast<time_t>(sleepNs / 1000000000LL);
+        req.tv_nsec = static_cast<long>(sleepNs % 1000000000LL);
+        nanosleep(&req, nullptr);
+    }
+    while (nowNs() < s_nextNs)
+    {
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#elif defined(__x86_64__)
+        __asm__ volatile("pause");
+#endif
     }
 #else
     (void)fps;

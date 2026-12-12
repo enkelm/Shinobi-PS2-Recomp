@@ -99,6 +99,10 @@ namespace ps2x::net
         if (connect)
             WinHttpCloseHandle(connect);
         WinHttpCloseHandle(session);
+#elif defined(__APPLE__)
+        extern HttpResult httpRequestMacOS(const std::string &method, const std::string &url, const std::string &body,
+                                           int timeoutMs, const std::string &extraHeaders);
+        return httpRequestMacOS(method, url, body, timeoutMs, extraHeaders);
 #else
         result.error = "not on this platform";
 #endif

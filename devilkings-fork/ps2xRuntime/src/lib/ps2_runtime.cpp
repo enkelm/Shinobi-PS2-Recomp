@@ -4937,8 +4937,7 @@ void main()
         void drawFps(const Rectangle &picture)
         {
             const double now = GetTime();
-            extern std::atomic<uint64_t> g_ps2SwapCount; // the game's own buffer swaps: this is the counter that ticks on every path
-            const uint64_t frames = g_ps2SwapCount.load(std::memory_order_relaxed);
+            const uint64_t frames = ::g_ps2SwapCount.load(std::memory_order_relaxed);
             if (now - fpsTime >= 0.5)
             {
                 if (fpsTime > 0.0)
@@ -5834,7 +5833,11 @@ void PS2Runtime::run()
                 if (s_restartAt >= 0.0 && GetTime() >= s_restartAt)
                 {
                     s_restartAt = -1.0;
+#if defined(_WIN32)
                     _putenv_s("PS2X_TEST_RESTART_AT", "");
+#else
+                    unsetenv("PS2X_TEST_RESTART_AT");
+#endif
                     std::fprintf(stderr, "[test] restart by PS2X_TEST_RESTART_AT\n");
                     g_ps2HotkeyRestart.store(true, std::memory_order_relaxed);
                 }

@@ -112,6 +112,9 @@ PUBLIC
 file(GLOB_RECURSE PS2RECOMP_EXE_SOURCES CONFIGURE_DEPENDS
     src/runner/*.cpp
 )
+if(NOT PS2RECOMP_EXE_SOURCES)
+    set(PS2RECOMP_EXE_SOURCES src/cli/main.cpp)
+endif()
 
 add_executable(ps2_recomp ${PS2RECOMP_EXE_SOURCES})
 

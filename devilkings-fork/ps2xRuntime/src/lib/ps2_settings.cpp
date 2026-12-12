@@ -344,11 +344,19 @@ namespace ps2x::settings
                 add({"video", "allow_8k", "8K resolution",
                      "Offers 12x (8K) in the launcher's Resolution list. Needs a very powerful graphics card.", Kind::Bool,
                      "false", nullptr, {}, {}, 0, 0, nullptr, false});
+#if defined(__APPLE__)
+                Definition gpuApi{"video", "pcsx2_renderer", "Graphics API (PCSX2)",
+                                  "Which GPU interface the PCSX2 renderer uses.",
+                                  Kind::Choice, "metal", "PS2X_PCSX2_RENDERER", {"metal", "software"},
+                                  {"Metal", "Software"}, 0, 0, nullptr, false};
+                gpuApi.choiceEnvironment = {"metal", "software"};
+#else
                 Definition gpuApi{"video", "pcsx2_renderer", "Graphics API (PCSX2)",
                                   "Which GPU interface the PCSX2 renderer uses. Both give the same picture.",
                                   Kind::Choice, "d3d11", "PS2X_PCSX2_RENDERER", {"d3d11", "vulkan"},
                                   {"Direct3D 11", "Vulkan"}, 0, 0, nullptr, false};
                 gpuApi.choiceEnvironment = {"d3d11", "vulkan"};
+#endif
                 add(gpuApi);
                 add({"video", "edge_aa", "Edge anti-aliasing (PCSX2)",
                      "The PS2's own edge smoothing (GS AA1) on the polygons that ask for it.", Kind::Bool, "false",

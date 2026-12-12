@@ -3231,7 +3231,19 @@ void EeScheduler::saveState(ps2x::savestate::Writer &out) const
     }
 }
 
+#if defined(_WIN32)
 extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId();
+#elif defined(__APPLE__)
+#include <pthread.h>
+static unsigned long GetCurrentThreadId()
+{
+    uint64_t tid = 0;
+    pthread_threadid_np(nullptr, &tid);
+    return static_cast<unsigned long>(tid);
+}
+#else
+static unsigned long GetCurrentThreadId() { return 0; }
+#endif
 bool EeScheduler::loadState(ps2x::savestate::Reader &in)
 {
     assertExecutor();
