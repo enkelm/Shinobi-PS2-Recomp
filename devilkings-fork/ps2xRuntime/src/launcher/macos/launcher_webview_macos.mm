@@ -113,7 +113,32 @@ namespace
         }
         g_assetsDir = g_root / "launcher_assets";
         g_page = g_assetsDir / "launcher.html";
-        g_gameDir = g_root / "game";
+
+        // Prefer an existing repo-level game/ directory (so development builds share game/ and saves/),
+        // otherwise store extracted game data in ~/Library/Application Support/Shinobi-PS2-Recomp/game
+        // rather than inside the read-only .app bundle.
+        g_gameDir.clear();
+        const std::vector<fs::path> gameCandidates = {
+            fs::current_path() / "game",
+            exeDir / "../../../../../game",
+            exeDir / "../../../../../../game",
+            exeDir / "../../../../../../../game",
+        };
+        for (const auto &gc : gameCandidates)
+        {
+            if (fs::exists(gc / "SLUS_204.59", ec) || fs::exists(gc / "SLUS_204.59;1", ec))
+            {
+                g_gameDir = fs::weakly_canonical(gc, ec);
+                break;
+            }
+        }
+        if (g_gameDir.empty())
+        {
+            if (const char *home = std::getenv("HOME"); home && *home)
+                g_gameDir = fs::path(home) / "Library/Application Support/Shinobi-PS2-Recomp/game";
+            else
+                g_gameDir = g_root / "game";
+        }
         fs::create_directories(g_gameDir, ec);
     }
 
@@ -304,6 +329,7 @@ namespace
         panel.canChooseFiles = YES;
         panel.canChooseDirectories = NO;
         panel.allowsMultipleSelection = NO;
+        // Include generic UTTypeData alongside extension UTTypes so macOS never grays out .iso / .chd / .bin files.
         NSMutableArray<UTType *> *types = [NSMutableArray array];
         for (NSString *ext in exts)
         {
@@ -311,6 +337,8 @@ namespace
             if (t)
                 [types addObject:t];
         }
+        if ([exts containsObject:@"iso"])
+            [types addObject:UTTypeData];
         if (types.count > 0)
             panel.allowedContentTypes = types;
 
