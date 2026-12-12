@@ -49,6 +49,11 @@ namespace ps2x::metal4
         bool frameGen = false;
         bool frameGenCut = false; // scene cut: reset A/B history instead of interpolating
         float frameGenT = 1.0f;   // interpolation factor 0..1 between A and B
+
+        // Cutscene FMV upscaling hint (Catmull-Rom bicubic + source-texel CAS sharpening in Metal 4)
+        bool isMovie = false;
+        uint32_t movieSrcW = 0;
+        uint32_t movieSrcH = 0;
     };
 
     class Metal4Presenter

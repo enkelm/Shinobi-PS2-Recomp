@@ -34,6 +34,12 @@ python3 "$ROOT/scripts/patch_mmi_shuffles.py" "$RUNNER_DIR"
 python3 "$ROOT/scripts/patch_vu0_mac.py" "$RUNNER_DIR"
 python3 "$ROOT/scripts/runner_patches.py" "$RUNNER_DIR"
 
+VU1_CAPTURE_DIR="${PS2X_VU1_CAPTURE:-$ROOT/build/vu1_capture}"
+if [ -d "$VU1_CAPTURE_DIR" ] && compgen -G "$VU1_CAPTURE_DIR/*.bin" > /dev/null; then
+    echo "==> Step 3b/5: Translating captured VU1 microprograms from $VU1_CAPTURE_DIR"
+    python3 "$ROOT/devilkings-fork/ps2xRuntime/tools/vu1rec.py" --prune "$RUNNER_DIR/vu1" "$VU1_CAPTURE_DIR"/*.bin
+fi
+
 echo "==> Step 4/5: Building native ARM64 Metal 4 ps2EntryRunner (unity batching, -j $NCPU)"
 cmake -S "$ROOT/devilkings-fork" -B "$BUILD_DIR" \
     -DFETCHCONTENT_FULLY_DISCONNECTED=ON \

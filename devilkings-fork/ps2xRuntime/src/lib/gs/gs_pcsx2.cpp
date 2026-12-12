@@ -565,15 +565,29 @@ namespace ps2x::pcsx2gs
                     // LOCAL PATCH (effects): two more of the bridge's full-frame (upscaled) settings are Ridge Racer V fixes
                     // that can eat Shinobi's screen effects: a depth-of-field blur rewrite keyed to one RR5 scratch block
                     // (0x1a40) and "large-ST" mode 2, which DROPS triangles with large texture coordinates (full-screen
-                    // effect quads are such triangles). Off for Shinobi, as in PCSX2. And PCSX2's own fix for blur/glow/fog
-                    // passes at a raised resolution, Native Scaling (they are drawn at the PS2's size, then scaled),
-                    // on (1 = Normal). Settings [effects] (launcher Mod Menu) override each one.
+                    // effect quads are such triangles). Off for Shinobi, as in PCSX2.
+                    // On macOS Metal, also match PCSX2's official GameDB entry for Shinobi (SLUS-20459, zero upscale hacks)
+                    // so RR5's HalfPixelOffset=2 / RoundSprite=1 / NativeScaling=1 don't put horizontal seam lines or
+                    // stripes across sword slash arcs, and enable High blending + HWAA1 for crisp thin blades and VFX.
+#if defined(__APPLE__)
+                    const char *defaults[][2] = {{"RRV_PCSX2_GS_METAL_TEXTURE_INSIDE_RT", "0"},
+                                                 {"RRV_PCSX2_GS_CPU_SPRITE_BW", "0"},
+                                                 {"RRV_PCSX2_GS_PALTEX", "0"},
+                                                 {"RRV_PCSX2_GS_FULL_DOF_NATIVE", "0"},
+                                                 {"RRV_PCSX2_GS_FULL_LARGE_ST", "0"},
+                                                 {"RRV_PCSX2_GS_FULL_NATIVE_SCALING", "0"},
+                                                 {"RRV_PCSX2_GS_FULL_HPO", "0"},
+                                                 {"RRV_PCSX2_GS_FULL_ROUND_SPRITE", "0"},
+                                                 {"RRV_PCSX2_GS_BLENDING", "3"},
+                                                 {"RRV_PCSX2_GS_FULL_HWAA1", "1"}};
+#else
                     const char *defaults[][2] = {{"RRV_PCSX2_GS_METAL_TEXTURE_INSIDE_RT", "0"},
                                                  {"RRV_PCSX2_GS_CPU_SPRITE_BW", "0"},
                                                  {"RRV_PCSX2_GS_PALTEX", "0"},
                                                  {"RRV_PCSX2_GS_FULL_DOF_NATIVE", "0"},
                                                  {"RRV_PCSX2_GS_FULL_LARGE_ST", "0"},
                                                  {"RRV_PCSX2_GS_FULL_NATIVE_SCALING", "1"}};
+#endif
                     for (const auto &kv : defaults)
                         if (!std::getenv(kv[0]))
                             ps2xSetEnv(kv[0], kv[1]);

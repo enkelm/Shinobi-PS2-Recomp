@@ -358,9 +358,15 @@ namespace ps2x::settings
                 gpuApi.choiceEnvironment = {"d3d11", "vulkan"};
 #endif
                 add(gpuApi);
+#if defined(__APPLE__)
+                add({"video", "edge_aa", "Edge anti-aliasing (PCSX2)",
+                     "The PS2's own edge smoothing (GS AA1) on the polygons that ask for it.", Kind::Bool, "true",
+                     "RRV_PCSX2_GS_FULL_HWAA1", {}, {}, 0, 0, nullptr, true}); // LOCAL PATCH: live
+#else
                 add({"video", "edge_aa", "Edge anti-aliasing (PCSX2)",
                      "The PS2's own edge smoothing (GS AA1) on the polygons that ask for it.", Kind::Bool, "false",
                      "RRV_PCSX2_GS_FULL_HWAA1", {}, {}, 0, 0, nullptr, true}); // LOCAL PATCH: live
+#endif
                 // LOCAL PATCH (HD textures): PCSX2's texture replacement (gs_pcsx2.cpp passes these to the bridge). A pack is
                 // PNGs in textures/SLUS-20459/replacements next to the launcher; without one nothing changes.
                 add({"video", "hd_textures", "HD texture packs",
@@ -391,10 +397,17 @@ namespace ps2x::settings
                 add(texFilter);
                 // LOCAL PATCH (low-end GPUs): PCSX2's blending accuracy. Basic is PCSX2's own default; Minimum skips the
                 // extra blending passes on slower graphics cards (the launcher's Low-end PC preset).
+#if defined(__APPLE__)
+                Definition blending{"video", "blending", "Blending accuracy (PCSX2)",
+                                    "How exactly see-through effects are blended. Minimum is lighter on slow graphics cards.",
+                                    Kind::Choice, "high", "RRV_PCSX2_GS_BLENDING", {"minimum", "basic", "medium", "high"},
+                                    {"Minimum", "Basic", "Medium", "High"}, 0, 0, nullptr, true}; // LOCAL PATCH: live
+#else
                 Definition blending{"video", "blending", "Blending accuracy (PCSX2)",
                                     "How exactly see-through effects are blended. Minimum is lighter on slow graphics cards.",
                                     Kind::Choice, "basic", "RRV_PCSX2_GS_BLENDING", {"minimum", "basic", "medium", "high"},
                                     {"Minimum", "Basic", "Medium", "High"}, 0, 0, nullptr, true}; // LOCAL PATCH: live
+#endif
                 blending.choiceEnvironment = {"0", "1", "2", "3"};
                 add(blending);
                 // LOCAL PATCH: the launcher's Effects tab (PCSX2 options through the bridge).
@@ -410,10 +423,17 @@ namespace ps2x::settings
                                   nullptr, false};
                 mipmap.choiceEnvironment = {"1", "0"};
                 add(mipmap);
+#if defined(__APPLE__)
+                Definition upfix{"video", "upscale_fixes", "Upscaling fixes (PCSX2)",
+                                 "Half-pixel offset and sprite rounding: removes seams and thin lines at high resolutions.",
+                                 Kind::Choice, "off", "RRV_PCSX2_GS_FULL_HPO", {"on", "off"}, {"On", "Off"}, 0, 0, nullptr,
+                                 false};
+#else
                 Definition upfix{"video", "upscale_fixes", "Upscaling fixes (PCSX2)",
                                  "Half-pixel offset and sprite rounding: removes seams and thin lines at high resolutions.",
                                  Kind::Choice, "on", "RRV_PCSX2_GS_FULL_HPO", {"on", "off"}, {"On", "Off"}, 0, 0, nullptr,
                                  false};
+#endif
                 upfix.choiceEnvironment = {"", "0"};
                 add(upfix);
                 // LOCAL PATCH: done by the window's own shader (casSharpen, ps2_runtime.cpp): PCSX2's CAS runs at its
@@ -476,11 +496,19 @@ namespace ps2x::settings
                 // LOCAL PATCH (effects): the PCSX2 renderer settings that decide whether Shinobi's screen effects (fog, glow,
                 // blur, trails) survive drawing above the PS2's resolution. Shinobi's defaults are set in gs_pcsx2.cpp
                 // (RR5-only fixes off, native scaling on); these only take effect when written to the file.
+#if defined(__APPLE__)
+                Definition nativeScaling{"effects", "native_scaling", "Effects at high resolution (PCSX2 native scaling)",
+                                         "Blur, glow and fog passes are drawn at the PS2's own size and then scaled, so they "
+                                         "keep their look when the game is drawn at 2x-6x. Off = PCSX2's plain upscaling.",
+                                         Kind::Choice, "off", "RRV_PCSX2_GS_FULL_NATIVE_SCALING", {"off", "normal", "aggressive"},
+                                         {"Off", "Normal", "Aggressive"}, 0, 0, nullptr, false};
+#else
                 Definition nativeScaling{"effects", "native_scaling", "Effects at high resolution (PCSX2 native scaling)",
                                          "Blur, glow and fog passes are drawn at the PS2's own size and then scaled, so they "
                                          "keep their look when the game is drawn at 2x-6x. Off = PCSX2's plain upscaling.",
                                          Kind::Choice, "normal", "RRV_PCSX2_GS_FULL_NATIVE_SCALING", {"off", "normal", "aggressive"},
                                          {"Off", "Normal", "Aggressive"}, 0, 0, nullptr, false};
+#endif
                 nativeScaling.choiceEnvironment = {"0", "1", "2"};
                 add(nativeScaling);
                 add({"effects", "rr5_dof_fix", "Ridge Racer blur fix (bridge)",

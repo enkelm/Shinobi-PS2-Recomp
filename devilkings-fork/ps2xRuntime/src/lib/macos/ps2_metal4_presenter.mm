@@ -43,6 +43,9 @@ namespace ps2x::metal4
             int32_t fxaa;
             int32_t useBilinear;
             int32_t isSubtitlePass;
+            float movieTexSize[2];
+            int32_t isMovie;
+            int32_t pad0;
         };
 
         struct alignas(16) FlowSearchUniforms
@@ -844,6 +847,10 @@ namespace ps2x::metal4
                 u.fxaa = params.fxaa ? 1 : 0;
                 u.useBilinear = params.bilinear ? 1 : 0;
                 u.isSubtitlePass = 0;
+                u.movieTexSize[0] = params.movieSrcW >= 160u ? static_cast<float>(params.movieSrcW) : 640.0f;
+                u.movieTexSize[1] = 448.0f;
+                u.isMovie = params.isMovie ? 1 : 0;
+                u.pad0 = 0;
 
                 const MTLGPUAddress uAddr = writeUniforms(u);
                 [m_impl->argTable4 setAddress:uAddr atIndex:0];

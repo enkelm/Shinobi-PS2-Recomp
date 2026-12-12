@@ -5458,9 +5458,11 @@ void PS2Runtime::run()
         float dstWidth = screenWidth;
         float dstHeight = screenHeight;
         // LOCAL PATCH: 32:9 and auto (ultrawide); the shape is the one the camera was widened to (ps2xWidescreenShape).
+        uint32_t activeMovieW = 0u, activeMovieH = 0u;
+        const bool moviePlayingNow = ps2xMoviePlaying(activeMovieW, activeMovieH);
         const bool wide = (presentation.aspect == "16:9" || presentation.aspect == "21:9" || presentation.aspect == "32:9" ||
                            presentation.aspect == "auto") &&
-                          !ps2x::hud::pillarbox();
+                          !ps2x::hud::pillarbox() && !moviePlayingNow;
         extern double ps2xWidescreenShape();
         const float shape = !wide && presentation.aspect != "stretch" ? 4.0f / 3.0f
                             : wide                                    ? static_cast<float>(ps2xWidescreenShape())
@@ -5472,11 +5474,12 @@ void PS2Runtime::run()
         }
         Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
         float centreShift = g_ps2CentreShift.load(std::memory_order_relaxed); // issue #8
+        if (moviePlayingNow)
+            centreShift = 0.0f;
         bool movieSubtitles = false; // IMAX mode: the movie's subtitles drawn over its bottom (see below)
         Rectangle subtitleSrc{};
-        // LOCAL PATCH (IMAX mode for movies, see NoteMovieBars): only the movie's rows, at the movie's own shape. It
-        // fills the screen when that takes at most 6% off the movie's sides (1.87:1 on 16:9: 2.4% a side); a wider
-        // screen gets bars at the sides, a narrower one small bars above and below.
+        // LOCAL PATCH (IMAX mode for movies, see NoteMovieBars): crop only the movie's active rows and preserve the
+        // movie's exact unstretched, uncropped display aspect ratio ((4/3) / kept, ~1.867:1 for Shinobi's 640x320 FMVs).
         {
             static uint64_t s_imaxVersion = ~0ull;
             static bool s_imax = false;
@@ -5489,16 +5492,23 @@ void PS2Runtime::run()
             const float cutBottom = s_imax ? g_ps2MovieCutBottom.load(std::memory_order_relaxed) : 0.0f;
             if (cutTop + cutBottom > 0.0f && screenWidth > 0.0f && screenHeight > 0.0f)
             {
-                // The movie's rows over the picture's usual width (the whole screen in 16:9 / 21:9) and the screen's
-                // whole height: no bars anywhere (the movie is stretched to the screen's shape, as the game's own
-                // widescreen picture is).
                 const float kept = 1.0f - cutTop - cutBottom;
                 // GitHub issue #18: a hair off each side (1 of the PS2's 640 columns), so the picture's last column
                 // (left over, often blue) is not stretched into a line down the screen's edge.
                 // (1 column was not enough: the blue one is the second or third from the right edge, seen at 21:9.)
                 const float column = srcWidth / 640.0f;
                 srcRect = Rectangle{column, srcHeight * cutTop, srcWidth - 4.0f * column, srcHeight * kept};
-                dstHeight = screenHeight;
+                if (presentation.aspect != "stretch")
+                {
+                    const float movieAspect = (4.0f / 3.0f) / std::max(0.25f, kept);
+                    dstWidth = std::min(screenWidth, screenHeight * movieAspect);
+                    dstHeight = dstWidth / movieAspect;
+                }
+                else
+                {
+                    dstWidth = screenWidth;
+                    dstHeight = screenHeight;
+                }
                 centreShift = 0.0f;
                 if (cutBottom > 0.0f && g_ps2MovieSubtitles.load(std::memory_order_relaxed))
                 {
@@ -5542,6 +5552,9 @@ void PS2Runtime::run()
             mp.bilinear = (presentation.filter != "sharp");
             mp.dimForMenu = ps2x::ingame::isOpen();
             mp.vsync = (presentation.vsync != 0);
+            mp.isMovie = moviePlayingNow;
+            mp.movieSrcW = activeMovieW;
+            mp.movieSrcH = activeMovieH;
             ps2x::framegen::metal4State(mp.frameGen, mp.frameGenCut, mp.frameGenT);
 
             // Optional HD replacement FMV

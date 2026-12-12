@@ -832,10 +832,20 @@ namespace ps2x::vu1c
                 // zero, and an infinite or NaN operand never gives zero. The exact path then reports Z (and S for -0)
                 // for that same signed zero (round-to-zero gives +0 for x - x in float and double alike). It used to
                 // take the slow exact path every time. PS2X_VU1_SELFTEST=1 checks it against the exact path.
+                const __m128i absMask = _mm_set1_epi32(0x7FFFFFFF);
                 const __m128i zeroResult =
-                    _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(result), _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128());
+                    _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(result), absMask), _mm_setzero_si128());
                 zeroLanes = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(zeroResult))) & lanes;
+#if defined(USE_SSE2NEON)
+                // ARM64 FPCR.FZ ties FTZ and DAZ, so ADD/SUB can flush a denormal difference to 0;
+                // only treat zeroResult as exact cancellation when |left| == |right| (or both are denorm/0).
+                const __m128i exactCancel = _mm_cmpeq_epi32(
+                    _mm_and_si128(_mm_castps_si128(left), absMask),
+                    _mm_and_si128(_mm_castps_si128(right), absMask));
+                fast = _mm_or_si128(fast, _mm_and_si128(zeroResult, exactCancel));
+#else
                 fast = _mm_or_si128(fast, zeroResult);
+#endif
             }
             if (g_vu1FastMode || (static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(fast))) & lanes) == lanes)
             {
@@ -923,7 +933,18 @@ namespace ps2x::vu1c
                     fast = _mm_or_si128(mid, _mm_and_si128(zeroOperand, zeroResult));
             }
             if constexpr (kKind == kFmacAdd || kKind == kFmacSub)
-                fast = _mm_or_si128(fast, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(result), absMask), _mm_setzero_si128()));
+            {
+                const __m128i zeroResult =
+                    _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(result), absMask), _mm_setzero_si128());
+#if defined(USE_SSE2NEON)
+                const __m128i exactCancel = _mm_cmpeq_epi32(
+                    _mm_and_si128(_mm_castps_si128(left), absMask),
+                    _mm_and_si128(_mm_castps_si128(right), absMask));
+                fast = _mm_or_si128(fast, _mm_and_si128(zeroResult, exactCancel));
+#else
+                fast = _mm_or_si128(fast, zeroResult);
+#endif
+            }
             if (g_vu1FastMode || (static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(fast))) & lanes) == lanes)
             {
                 if (g_vu1FastMode)
@@ -997,7 +1018,12 @@ namespace ps2x::vu1c
                 g_exactByKind[kKind].fetch_add(1u, std::memory_order_relaxed);
             }
             const unsigned int savedCsr = _mm_getcsr();
+#if defined(USE_SSE2NEON)
+            // ARM64 FPCR.FZ controls both FTZ (0x8000) and DAZ (0x0040); clear both to disable flush-to-zero.
+            _mm_setcsr(savedCsr & ~(0x0040u | 0x8000u));
+#else
             _mm_setcsr(savedCsr & ~0x0040u);
+#endif
             left = norm4(left);
             right = norm4(right);
             {

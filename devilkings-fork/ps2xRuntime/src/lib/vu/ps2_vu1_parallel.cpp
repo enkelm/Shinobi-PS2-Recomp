@@ -997,7 +997,11 @@ void VU1Interpreter::Parallel::check(Slot &slot)
     std::vector<uint8_t> serialMemory = committedMemory;
     std::vector<uint8_t> serialPackets;
     const unsigned int savedCsr = _mm_getcsr();
+#if defined(USE_SSE2NEON)
+    _mm_setcsr(slot.csr & ~(0x0040u | 0x8000u)); // runCompiled adds DAZ itself; ARM64 FPCR.FZ ties FTZ and DAZ
+#else
     _mm_setcsr(slot.csr & ~0x0040u); // runCompiled adds DAZ itself
+#endif
     v.runCompiled(*slot.program, serialMemory.data(), dataSize, v.m_cycle + slot.maxCycles, &serialPackets);
     _mm_setcsr(savedCsr);
     const bool serialEnded = v.m_compiledExec->exit == ps2x::vu1c::Exit::Ended;

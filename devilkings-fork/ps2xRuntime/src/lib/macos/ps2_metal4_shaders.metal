@@ -17,6 +17,9 @@ struct PresentUniforms
     int fxaa;
     int useBilinear;
     int isSubtitlePass;
+    float2 movieTexSize;  // native PS2 movie grid in full-frame UV space (640 x 448)
+    int isMovie;
+    int pad0;
 };
 
 struct VertexOut
@@ -91,6 +94,63 @@ static inline float3 fxaaSample(texture2d<float> tex, sampler s, float2 uv, floa
     return (lb < lmin || lb > lmax) ? a : b;
 }
 
+// Fast ringing-clamped 5-tap Catmull-Rom bicubic upscaler evaluated in native movie texel space
+// (recovering clean source texel centers and avoiding black-bar edge bleed).
+static inline float3 sampleMovieBicubic(texture2d<float> tex, sampler s, float2 uv, float2 movieTexSize, float4 srcRectUv)
+{
+    float2 invTex = 1.0f / max(movieTexSize, float2(1.0f));
+    float2 uvMin = srcRectUv.xy + 0.5f * invTex;
+    float2 uvMax = srcRectUv.xy + srcRectUv.zw - 0.5f * invTex;
+    float2 samplePos = clamp(uv, uvMin, uvMax) * movieTexSize;
+    float2 texPos1 = floor(samplePos - 0.5f) + 0.5f;
+    float2 f = samplePos - texPos1;
+
+    float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
+    float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+    float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
+    float2 w3 = f * f * (-0.5f + 0.5f * f);
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-5f));
+
+    float2 tc0 = clamp((texPos1 - 1.0f) * invTex, uvMin, uvMax);
+    float2 tc3 = clamp((texPos1 + 2.0f) * invTex, uvMin, uvMax);
+    float2 tc12 = clamp((texPos1 + offset12) * invTex, uvMin, uvMax);
+
+    float3 s0 = sampleTex(tex, s, float2(tc12.x, tc0.y));
+    float3 s1 = sampleTex(tex, s, float2(tc0.x, tc12.y));
+    float3 s2 = sampleTex(tex, s, float2(tc12.x, tc12.y));
+    float3 s3 = sampleTex(tex, s, float2(tc3.x, tc12.y));
+    float3 s4 = sampleTex(tex, s, float2(tc12.x, tc3.y));
+
+    float cw0 = w12.x * w0.y;
+    float cw1 = w0.x * w12.y;
+    float cw2 = w12.x * w12.y;
+    float cw3 = w3.x * w12.y;
+    float cw4 = w12.x * w3.y;
+    float3 bicubic = (s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) /
+                     max(cw0 + cw1 + cw2 + cw3 + cw4, 1e-5f);
+
+    // Clamp to the local 4-neighbor envelope to eliminate ringing halos around high-contrast edges.
+    float3 mn = min(s2, min(min(s0, s4), min(s1, s3)));
+    float3 mx = max(s2, max(max(s0, s4), max(s1, s3)));
+    return clamp(bicubic, mn, mx);
+}
+
+static inline float3 casSharpenClamped(texture2d<float> tex, sampler s, float2 uv, float3 c,
+                                       float2 step, float sharpen, float2 uvMin, float2 uvMax)
+{
+    float3 n = sampleTex(tex, s, clamp(uv + float2(0.0f, -step.y), uvMin, uvMax));
+    float3 b = sampleTex(tex, s, clamp(uv + float2(0.0f,  step.y), uvMin, uvMax));
+    float3 e = sampleTex(tex, s, clamp(uv + float2( step.x, 0.0f), uvMin, uvMax));
+    float3 w = sampleTex(tex, s, clamp(uv + float2(-step.x, 0.0f), uvMin, uvMax));
+    float3 mn = min(c, min(min(n, b), min(e, w)));
+    float3 mx = max(c, max(max(n, b), max(e, w)));
+    float3 amp = sqrt(clamp(min(mn, 1.0f - mx) / max(mx, float3(1.0f / 255.0f)), 0.0f, 1.0f));
+    float3 weight = amp * (-1.0f / mix(8.0f, 4.5f, sharpen));
+    return clamp((c + (n + b + e + w) * weight) / (1.0f + 4.0f * weight), mn, mx);
+}
+
 fragment float4 shinobi_present_fs(VertexOut in [[stage_in]],
                                    constant PresentUniforms &u [[buffer(0)]],
                                    texture2d<float> srcTex [[texture(0)]],
@@ -116,10 +176,24 @@ fragment float4 shinobi_present_fs(VertexOut in [[stage_in]],
         shade *= clamp(1.0f - 0.25f * dot(n * n, n * n), 0.0f, 1.0f);
     }
 
-    float3 color = (u.fxaa != 0) ? fxaaSample(srcTex, linSampler, uv, u.textureSize)
-                                 : sampleTex(srcTex, s, uv);
-    if (u.sharpen > 0.0f)
-        color = casSharpen(srcTex, linSampler, uv, color, u.screenStep, u.sharpen);
+    float3 color;
+    if (u.isMovie != 0 && u.useBilinear != 0)
+    {
+        float2 invMovie = 1.0f / max(u.movieTexSize, float2(1.0f));
+        float2 uvMin = u.srcRectUv.xy + 0.5f * invMovie;
+        float2 uvMax = u.srcRectUv.xy + u.srcRectUv.zw - 0.5f * invMovie;
+        color = sampleMovieBicubic(srcTex, linSampler, uv, u.movieTexSize, u.srcRectUv);
+        // Source-texel Contrast Adaptive Sharpening so 640x320 FMVs look noticeably crispier without halos.
+        float movieSharp = max(u.sharpen, 0.55f);
+        color = casSharpenClamped(srcTex, linSampler, uv, color, 0.75f * invMovie, movieSharp, uvMin, uvMax);
+    }
+    else
+    {
+        color = (u.fxaa != 0) ? fxaaSample(srcTex, linSampler, uv, u.textureSize)
+                              : sampleTex(srcTex, s, uv);
+        if (u.sharpen > 0.0f)
+            color = casSharpen(srcTex, linSampler, uv, color, u.screenStep, u.sharpen);
+    }
 
     if (u.mode >= 1)
     {
