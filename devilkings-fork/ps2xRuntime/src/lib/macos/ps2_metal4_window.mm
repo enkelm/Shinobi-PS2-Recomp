@@ -472,6 +472,20 @@ namespace
 }
 @end
 
+@interface ShinobiWindow : NSWindow
+@end
+
+@implementation ShinobiWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen
+{
+    if ((self.styleMask & NSWindowStyleMaskTitled) == 0)
+        return frameRect;
+    return [super constrainFrameRect:frameRect toScreen:screen];
+}
+@end
+
 namespace ps2x::metal4
 {
     void pumpEvents()
@@ -555,10 +569,11 @@ void InitWindow(int width, int height, const char *title)
                                         NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
 
         NSRect rect = NSMakeRect(0, 0, w, hgt);
-        NSWindow *win = [[NSWindow alloc] initWithContentRect:rect
-                                                    styleMask:style
-                                                      backing:NSBackingStoreBuffered
-                                                        defer:NO];
+        NSWindow *win = [[ShinobiWindow alloc] initWithContentRect:rect
+                                                         styleMask:style
+                                                           backing:NSBackingStoreBuffered
+                                                             defer:NO];
+        win.releasedWhenClosed = NO;
         win.title = title ? [NSString stringWithUTF8String:title] : @"Shinobi";
         win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
         win.acceptsMouseMovedEvents = YES;
@@ -651,7 +666,11 @@ void SetWindowSize(int width, int height)
         auto &h = host();
         if (!h.window)
             return;
-        [h.window setContentSize:NSMakeSize(std::max(1, width), std::max(1, height))];
+        const NSRect oldFrame = h.window.frame;
+        NSRect newFrame = [h.window frameRectForContentRect:NSMakeRect(0, 0, std::max(1, width), std::max(1, height))];
+        newFrame.origin.x = oldFrame.origin.x;
+        newFrame.origin.y = NSMaxY(oldFrame) - newFrame.size.height;
+        [h.window setFrame:newFrame display:YES];
         h.syncDrawableSize();
     }
 }
@@ -693,7 +712,13 @@ void SetWindowState(unsigned int flags)
         if (!h.window)
             return;
         if (flags & FLAG_WINDOW_UNDECORATED)
+        {
             h.window.styleMask = NSWindowStyleMaskBorderless;
+            [h.window makeKeyAndOrderFront:nil];
+            [h.window makeFirstResponder:h.metalView];
+            h.focused = true;
+            h.syncDrawableSize();
+        }
         if (flags & FLAG_WINDOW_TOPMOST)
             h.window.level = NSFloatingWindowLevel;
     }
@@ -711,6 +736,10 @@ void ClearWindowState(unsigned int flags)
         {
             h.window.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                  NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+            [h.window makeKeyAndOrderFront:nil];
+            [h.window makeFirstResponder:h.metalView];
+            h.focused = true;
+            h.syncDrawableSize();
         }
         if (flags & FLAG_WINDOW_TOPMOST)
             h.window.level = NSNormalWindowLevel;

@@ -1781,6 +1781,7 @@ static void UpdateStatsTitle(uint64_t currentTick)
         {
             const char *gpu = std::getenv("PS2X_PCSX2_RENDERER");
             rendererTag = !gpu || std::strcmp(gpu, "d3d11") == 0 ? "PCSX2 GS D3D11"
+                          : std::strcmp(gpu, "metal") == 0       ? "PCSX2 GS Metal"
                           : std::strcmp(gpu, "vulkan") == 0      ? "PCSX2 GS Vulkan"
                                                                  : "PCSX2 GS software";
         }

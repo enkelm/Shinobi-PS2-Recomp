@@ -68,6 +68,18 @@ namespace ps2x::ingame
             if (const char *e = std::getenv("PS2X_MENU_PAGE"))
                 return fs::path(e);
             std::error_code ec;
+            if (NSString *resPath = [[NSBundle mainBundle] resourcePath])
+            {
+                fs::path bundled = fs::path(resPath.UTF8String) / "launcher_assets/launcher.html";
+                if (fs::exists(bundled, ec))
+                    return fs::absolute(bundled, ec);
+            }
+            if (NSString *exePath = [[NSBundle mainBundle] executablePath])
+            {
+                fs::path sibling = fs::path(exePath.UTF8String).parent_path() / "../Resources/launcher_assets/launcher.html";
+                if (fs::exists(sibling, ec))
+                    return fs::absolute(sibling, ec);
+            }
             for (const char *candidate : {"launcher_assets/launcher.html", "../launcher_assets/launcher.html"})
                 if (fs::exists(candidate, ec))
                     return fs::absolute(candidate, ec);

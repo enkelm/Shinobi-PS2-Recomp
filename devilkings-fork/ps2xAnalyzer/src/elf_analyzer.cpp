@@ -548,6 +548,13 @@ namespace ps2recomp
             return false;
         }
 
+        // A store in the delay slot of the preceding branch/jump executes as part of that
+        // branch, not as a setup store before the following instruction.
+        if (index > 0 && instructions[index - 1].hasDelaySlot)
+        {
+            return false;
+        }
+
         const Instruction &nextInst = instructions[index + 1];
         if (nextInst.opcode != OPCODE_J && nextInst.opcode != OPCODE_JAL)
         {
@@ -567,6 +574,20 @@ namespace ps2recomp
 
         const uint32_t jumpTarget = decodeAbsoluteJumpTarget(nextInst.address, nextInst.target);
         if (!isCodeAddress(jumpTarget))
+        {
+            return false;
+        }
+
+        // Combined RWX sections (such as Metrowerks CodeWarrior's single `main` section in
+        // SLUS_204.59) place global .data variables inside an executable section. Only flag
+        // self-modifying code when the store actually writes inside the jumped-to function.
+        const auto jumpFuncIt = m_context.functionIndexByStart.find(jumpTarget);
+        if (jumpFuncIt == m_context.functionIndexByStart.end())
+        {
+            return false;
+        }
+        const Function &jumpFunc = m_context.functions[jumpFuncIt->second];
+        if (targetAddr < jumpFunc.start || targetAddr >= jumpFunc.end)
         {
             return false;
         }
