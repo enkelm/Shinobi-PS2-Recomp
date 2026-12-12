@@ -784,6 +784,11 @@ if(PS2X_PGS_DIR AND NOT PS2X_IS_VITA AND NOT APPLE)
     endif()
 endif()
 
+target_include_directories(ps2EntryRunner
+    PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/runner
+)
+
 target_link_libraries(ps2EntryRunner
     PRIVATE
     ps2_runtime

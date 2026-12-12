@@ -293,9 +293,23 @@ for name, pc in (('Draw__12Ml_TexScreenFv_0x3b1650.cpp', '3B1650'), ('Draw__14Ml
 FAIR_DECL = 'bool ps2xFairBoss(); // ps2_fair_boss.cpp (LOCAL PATCH: fair final boss mod)\n'
 
 
+def resolve_runner_file(fname, pc=None):
+    path = os.path.join(D, fname)
+    if os.path.exists(path):
+        return path
+    if pc is not None:
+        for start, end, f in sorted(funcs, key=lambda x: x[1] - x[0]):
+            if start <= pc < end:
+                return os.path.join(D, f)
+    return path
+
+
 def fair_hook(fname, before_pc, code, marker):
     """Put `code` just before the instruction at `before_pc` (after its label, so jumps to it run it too)."""
-    path = os.path.join(D, fname)
+    path = resolve_runner_file(fname, before_pc)
+    if not os.path.exists(path):
+        print('fair_hook: file not found for 0x%x (%s)' % (before_pc, fname))
+        return 0
     raw = read(path)
     if marker in raw:
         return 0
@@ -303,7 +317,7 @@ def fair_hook(fname, before_pc, code, marker):
     t = raw.replace('\r\n', '\n')
     anchor = '\n    // 0x%x: ' % before_pc
     if t.count(anchor) != 1:
-        print('fair boss: anchor 0x%x not found once in %s (%d)' % (before_pc, fname, t.count(anchor)))
+        print('fair boss: anchor 0x%x not found once in %s (%d)' % (before_pc, os.path.basename(path), t.count(anchor)))
         return 0
     k = t.index(anchor) + 1
     t = t[:k] + code + t[k:]
@@ -316,7 +330,10 @@ def fair_hook(fname, before_pc, code, marker):
 
 def fair_call_arg(fname, target, call_pc, code, marker):
     """Put `code` just before the call (jal) at `call_pc` to `target` is made (its delay slot has already run)."""
-    path = os.path.join(D, fname)
+    path = resolve_runner_file(fname, call_pc)
+    if not os.path.exists(path):
+        print('fair_call_arg: file not found for 0x%x (%s)' % (call_pc, fname))
+        return 0
     raw = read(path)
     if marker in raw:
         return 0
@@ -448,7 +465,8 @@ MOVIE_TRACK = ('    { extern int ps2xLangMovieTrack(const char *path, int reques
                '                                                         (int)(GPR_U32(ctx, 5) & 0xFFu))); } // LOCAL PATCH (languages movie track)' + chr(10))
 n = 0
 for fname in ('actSetup__9movieTaskFv_0x242070.cpp', 'entry_002420a8_0x2420a8.cpp'):
-    n += fair_hook(fname, 0x2420AC, MOVIE_TRACK, 'LOCAL PATCH (languages movie track)')
+    if os.path.exists(os.path.join(D, fname)):
+        n += fair_hook(fname, 0x2420AC, MOVIE_TRACK, 'LOCAL PATCH (languages movie track)')
 print('languages movie track hooks added:', n, '(0 = already done; 2 on a fresh runner)')
 # ---- 13c. (v0.7.3) Subtitles on by default ([language] subtitles, ps2_lang_overlay.cpp ps2xSubtitlesForced).
 # GameSystem::IsSubtitle: lw v1, 0x270(a0); lui v0, 0x8000; jr ra; and v0, v1, v0. Just before the jr, bit 31 of v1 is set
@@ -596,15 +614,18 @@ print('split screen draw-pass hooks added:', n, '(0 = already done; 4 on a fresh
 def split_hook(files, pc, cond, target, marker, pre=''):
     k = 0
     for fname in files:
-        raw = read(os.path.join(D, fname))
+        p = os.path.join(D, fname)
+        if not os.path.exists(p):
+            continue
+        raw = read(p)
         if ('// 0x%x: ' % pc) not in raw:
             continue
         jump = ('ctx->pc = 0x%Xu; goto label_%x;' % (target, target)) if ('label_%x:' % target) in raw else ('ctx->pc = 0x%Xu; return;' % target)
         k += fair_hook(fname, pc, ('    { %s if (%s) { %s%s } } // %s' % (cond[0], cond[1], pre, jump, marker)) + chr(10), marker)
     return k
-MAIN = ['ps2_main_0x234240.cpp', 'entry_00234298_0x234298.cpp', 'entry_002342bc_0x2342bc.cpp', 'entry_00234310_0x234310.cpp']
-ROOTS = ['RootMain_0x233c30.cpp', 'entry_00233c7c_0x233c7c.cpp']
-RENDER = ['Render__10GameSystemFv_0x23a240.cpp', 'entry_0023a290_0x23a290.cpp']
+MAIN = [f for f in ['ps2_main_0x234240.cpp', 'entry_00234298_0x234298.cpp', 'entry_002342bc_0x2342bc.cpp', 'entry_00234310_0x234310.cpp'] if os.path.exists(os.path.join(D, f))]
+ROOTS = [f for f in ['RootMain_0x233c30.cpp', 'entry_00233c7c_0x233c7c.cpp'] if os.path.exists(os.path.join(D, f))]
+RENDER = [f for f in ['Render__10GameSystemFv_0x23a240.cpp', 'entry_0023a290_0x23a290.cpp'] if os.path.exists(os.path.join(D, f))]
 PB = ('extern bool ps2xSplitPassB();', 'ps2xSplitPassB()')
 PA = ('extern bool ps2xSplitPassA();', 'ps2xSplitPassA()')
 n = 0
@@ -626,7 +647,10 @@ n += split_hook(RENDER, 0x23A24C, ('extern bool ps2xSplitSkipCountersB();', 'ps2
 print('split screen two-frame hooks added:', n, '(0 = already done; 18 on a fresh runner)')
 # Pass B's camera (ps2_coop.cpp ps2xSplitCamera): set for pass A's HyEnv::Render, put back right after it.
 for fname in ROOTS + ['entry_00233cac_0x233cac.cpp', 'entry_00233cfc_0x233cfc.cpp']:
-    raw = read(os.path.join(D, fname))
+    p = os.path.join(D, fname)
+    if not os.path.exists(p):
+        continue
+    raw = read(p)
     if '// 0x233ce4: ' in raw:
         n += fair_hook(fname, 0x233CE4, '    { extern void ps2xSplitCamera(uint8_t *, uint32_t); ps2xSplitCamera(rdram, GPR_U32(ctx, 2)); } // LOCAL PATCH (split camera)\n', 'LOCAL PATCH (split camera)')
     if '// 0x233cfc: ' in raw:
@@ -666,7 +690,10 @@ import os as _os
 def hook_all(files, pc, code, marker):
     k = 0
     for fname in files:
-        if ('// 0x%x: ' % pc) in read(_os.path.join(D, fname)):
+        p = _os.path.join(D, fname)
+        if not _os.path.exists(p):
+            continue
+        if ('// 0x%x: ' % pc) in read(p):
             k += fair_hook(fname, pc, code, marker)
     return k
 n = 0

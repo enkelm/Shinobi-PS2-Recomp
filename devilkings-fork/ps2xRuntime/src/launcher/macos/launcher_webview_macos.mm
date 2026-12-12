@@ -483,6 +483,12 @@ int main(int argc, char **argv)
         launcher::update::cleanup(g_root);
         g_mine.load((g_root / "launcher.ini").string());
         g_game.load((g_gameDir / "settings.ini").string());
+        if (g_game.get("video", "renderer", "").empty())
+            g_game.set("video", "renderer", "pcsx2");
+        if (g_game.get("video", "pcsx2_renderer", "").empty())
+            g_game.set("video", "pcsx2_renderer", "metal");
+        if (g_game.get("video", "render_scale", "").empty())
+            g_game.set("video", "render_scale", "3");
 
         bool smoke = false;
         for (int i = 1; i < argc; ++i)
