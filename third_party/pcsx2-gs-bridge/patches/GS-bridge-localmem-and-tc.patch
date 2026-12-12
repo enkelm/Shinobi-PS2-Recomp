@@ -1,0 +1,128 @@
+diff --git a/pcsx2/GS/GS.cpp b/pcsx2/GS/GS.cpp
+index 8291c3b..9cb9c0b 100644
+--- a/pcsx2/GS/GS.cpp
++++ b/pcsx2/GS/GS.cpp
+@@ -416,6 +416,49 @@ void GSReadLocalMemoryUnsync(u8* mem, u32 qwc, u64 BITBLITBUF, u64 TRXPOS, u64 T
+ 	g_gs_renderer->ReadLocalMemoryUnsync(mem, qwc, GIFRegBITBLTBUF{BITBLITBUF}, GIFRegTRXPOS{TRXPOS}, GIFRegTRXREG{TRXREG});
+ }
+ 
++bool GSReadLocalMemoryChecked(u8* mem, u32 byte_count, u64 BITBLITBUF, u64 TRXPOS, u64 TRXREG)
++{
++	if (!g_gs_renderer || !mem || byte_count == 0u)
++		return false;
++
++	g_gs_renderer->Flush(GSState::DOWNLOADFIFO);
++
++	if (g_gs_renderer->m_env.TRXDIR.XDIR != 1)
++		return false;
++
++	if (g_gs_renderer->m_env.BITBLTBUF.U64 != BITBLITBUF ||
++		g_gs_renderer->m_env.TRXPOS.U64 != TRXPOS ||
++		g_gs_renderer->m_env.TRXREG.U64 != TRXREG)
++		return false;
++
++	const u32 qwc = (byte_count + 15u) / 16u;
++	g_gs_renderer->InitReadFIFO(mem, qwc);
++	g_gs_renderer->ReadFIFO(mem, qwc);
++	return true;
++}
++
++bool GSSnapshotLocalMemory(u8* dst, u32 byte_count)
++{
++	if (!g_gs_renderer || !dst || byte_count != static_cast<u32>(g_gs_renderer->m_mem.m_vmsize))
++		return false;
++
++	g_gs_renderer->Flush(GSState::SAVESTATE);
++	g_gs_renderer->ReadbackTextureCache();
++	std::memcpy(dst, g_gs_renderer->m_mem.m_vm8, byte_count);
++	return true;
++}
++
++bool GSRestoreLocalMemory(const u8* src, u32 byte_count)
++{
++	if (!g_gs_renderer || !src || byte_count != static_cast<u32>(g_gs_renderer->m_mem.m_vmsize))
++		return false;
++
++	g_gs_renderer->Flush(GSState::LOADSTATE);
++	g_gs_renderer->PurgeTextureCache(true, true, true);
++	std::memcpy(g_gs_renderer->m_mem.m_vm8, src, byte_count);
++	return true;
++}
++
+ void GSgifTransfer(const u8* mem, u32 size)
+ {
+ 	g_gs_renderer->Transfer<3>(mem, size);
+diff --git a/pcsx2/GS/GS.h b/pcsx2/GS/GS.h
+index 892f406..239948d 100644
+--- a/pcsx2/GS/GS.h
++++ b/pcsx2/GS/GS.h
+@@ -66,6 +66,9 @@ void GSgifSoftReset(u32 mask);
+ void GSwriteCSR(u32 csr);
+ void GSInitAndReadFIFO(u8* mem, u32 size);
+ void GSReadLocalMemoryUnsync(u8* mem, u32 qwc, u64 BITBLITBUF, u64 TRXPOS, u64 TRXREG);
++bool GSReadLocalMemoryChecked(u8* mem, u32 byte_count, u64 BITBLITBUF, u64 TRXPOS, u64 TRXREG);
++bool GSSnapshotLocalMemory(u8* dst, u32 byte_count);
++bool GSRestoreLocalMemory(const u8* src, u32 byte_count);
+ void GSgifTransfer(const u8* mem, u32 size);
+ void GSgifTransfer1(u8* mem, u32 addr);
+ void GSgifTransfer2(u8* mem, u32 size);
+diff --git a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+index 98483f2..243f098 100644
+--- a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
++++ b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+@@ -48,42 +48,48 @@ GSRendererHW::~GSRendererHW()
+ 
+ void GSRendererHW::Destroy()
+ {
+-	g_texture_cache->RemoveAll(true, true, true);
++	if (g_texture_cache)
++		g_texture_cache->RemoveAll(true, true, true);
+ 	GSRenderer::Destroy();
+ }
+ 
+ void GSRendererHW::PurgeTextureCache(bool sources, bool targets, bool hash_cache)
+ {
+-	g_texture_cache->RemoveAll(sources, targets, hash_cache);
++	if (g_texture_cache)
++		g_texture_cache->RemoveAll(sources, targets, hash_cache);
+ }
+ 
+ void GSRendererHW::ReadbackTextureCache()
+ {
+-	g_texture_cache->ReadbackAll();
++	if (g_texture_cache)
++		g_texture_cache->ReadbackAll();
+ }
+ 
+ GSTexture* GSRendererHW::LookupPaletteSource(u32 CBP, u32 CPSM, u32 CBW, GSVector2i& offset, float* scale, const GSVector2i& size)
+ {
+-	return g_texture_cache->LookupPaletteSource(CBP, CPSM, CBW, offset, scale, size);
++	return g_texture_cache ? g_texture_cache->LookupPaletteSource(CBP, CPSM, CBW, offset, scale, size) : nullptr;
+ }
+ 
+ bool GSRendererHW::CanUpscale()
+ {
+ 	return GSConfig.UpscaleMultiplier != 1.0f;
+ }
+ 
+ float GSRendererHW::GetUpscaleMultiplier()
+ {
+ 	return GSConfig.UpscaleMultiplier;
+ }
+ 
+ void GSRendererHW::Reset(bool hardware_reset)
+ {
+ 	// Read back on CSR Reset, conditional downloading on render swap etc handled elsewhere.
+-	if (!hardware_reset)
+-		g_texture_cache->ReadbackAll();
++	if (g_texture_cache)
++	{
++		if (!hardware_reset)
++			g_texture_cache->ReadbackAll();
+ 
+-	g_texture_cache->RemoveAll(true, true, true);
++		g_texture_cache->RemoveAll(true, true, true);
++	}
+ 
+ 	GSRenderer::Reset(hardware_reset);
+ }

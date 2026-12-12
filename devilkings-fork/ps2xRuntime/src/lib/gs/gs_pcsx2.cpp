@@ -504,7 +504,9 @@ namespace ps2x::pcsx2gs
                 const std::string candidates[] = {
                     dir + "pcsx2-gs-bridge/librrv-pcsx2-gs-bridge.dylib",
                     dir + "../Frameworks/librrv-pcsx2-gs-bridge.dylib",
+                    dir + "../../../../build/macos/pcsx2-gs-bridge/librrv-pcsx2-gs-bridge.dylib",
                     "pcsx2-gs-bridge/librrv-pcsx2-gs-bridge.dylib",
+                    "build/macos/pcsx2-gs-bridge/librrv-pcsx2-gs-bridge.dylib",
                     "../pcsx2-gs-bridge/librrv-pcsx2-gs-bridge.dylib",
                 };
                 dllPath = candidates[0];

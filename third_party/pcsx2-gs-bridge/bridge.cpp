@@ -30,6 +30,26 @@
 #include "pcsx2/Memory.h"
 #include "pcsx2/VMManager.h"
 
+#if !defined(PCSX2_HAS_RRV_BRIDGE_HOOKS)
+// LOCAL PATCH (macOS Metal / stock PCSX2 2.8.2): Compatibility shims for Ridge Racer V diagnostic hooks when building
+// against stock PCSX2 2.8.2 + Shinobi patches. Shinobi explicitly disables all RR5-specific hacks.
+inline void GSRrvSetFieldOfyCanonical(uint32_t, uint32_t) {}
+inline void GSRrvSetRoundSpriteUOnly(bool) {}
+inline void GSRrvSetSpriteCoverage(bool) {}
+inline void GSRrvSetNativeBlurCopy(uint32_t) {}
+inline void GSRrvSetDropLargeSTTriangles(bool) {}
+inline void GSRrvResetDirectPresentCount() {}
+inline uint64_t GSRrvGetDirectPresentCount() { return 0; }
+inline uint64_t GSRrvGetFieldOfyCanonicalCount() { return 0; }
+inline uint64_t GSRrvGetDroppedLargeSTTriangles() { return 0; }
+inline uint32_t GSRrvNativeBlurCopyBlock() { return 0; }
+inline uint64_t GSRrvGetNativeBlurCopyCount(uint32_t) { return 0; }
+inline uint64_t GSRrvGetSpriteCoverageDraws() { return 0; }
+inline uint64_t GSRrvSpriteKey(uint16_t, uint16_t, uint16_t, uint16_t) { return 0; }
+inline void GSRrvMarkAlignedSprite(uint64_t) {}
+inline void GSRrvClearAlignedSprites() {}
+#endif
+
 #include "imgui.h"
 
 #include <algorithm>
@@ -585,7 +605,9 @@ void ApplyRrvMetalHardwareProfile(GSRendererType renderer, Pcsx2Config::GSOption
     options.UserHacks_TextureInsideRt = texture_inside_rt;
     options.UserHacks_CPUSpriteRenderBW = cpu_sprite_bw;
     options.UserHacks_CPUSpriteRenderLevel = 1;
+#if defined(PCSX2_HAS_RRV_BRIDGE_HOOKS)
     options.UserHacks_RewriteLargeST = true;
+#endif
     bool paltex = true;
     const bool paltex_overridden = ParseMetalPaltexOverride(paltex);
     options.GPUPaletteConversion = paltex;
@@ -599,7 +621,11 @@ void ApplyRrvMetalHardwareProfile(GSRendererType renderer, Pcsx2Config::GSOption
                  static_cast<unsigned>(options.UserHacks_CPUSpriteRenderBW),
                  cpu_sprite_overridden ? " [diagnostic override]" : "",
                  static_cast<unsigned>(options.UserHacks_CPUSpriteRenderLevel),
+#if defined(PCSX2_HAS_RRV_BRIDGE_HOOKS)
                  static_cast<unsigned>(options.UserHacks_RewriteLargeST),
+#else
+                 0u,
+#endif
                  static_cast<unsigned>(options.GPUPaletteConversion),
                  paltex_overridden ? " [env override]" : "");
 }
@@ -1528,7 +1554,11 @@ extern "C" RrvPcsx2GsBridge* rrv_pcsx2_gs_bridge_create(
         // triangles it had to rewrite (mode 2). Race captures move closer to
         // field mode in every changed field. RRV_PCSX2_GS_FULL_LARGE_ST=0 (no
         // rewrite) / 1 (rewrite only) / 2 (default) for A/B.
+#if defined(PCSX2_HAS_RRV_BRIDGE_HOOKS)
         unsigned large_st = options.UserHacks_RewriteLargeST ? 2u : 0u;
+#else
+        unsigned large_st = 0u;
+#endif
         if (const char* value = std::getenv("RRV_PCSX2_GS_FULL_LARGE_ST"); value && value[0] != '\0')
         {
             if ((value[0] < '0' || value[0] > '2') || value[1] != '\0')
@@ -1539,7 +1569,9 @@ extern "C" RrvPcsx2GsBridge* rrv_pcsx2_gs_bridge_create(
             large_st = static_cast<unsigned>(value[0] - '0');
             fixes_overridden = true;
         }
+#if defined(PCSX2_HAS_RRV_BRIDGE_HOOKS)
         options.UserHacks_RewriteLargeST = large_st != 0u;
+#endif
         GSRrvSetDropLargeSTTriangles(large_st == 2u);
         std::fprintf(stderr, "[pcsx2-gs-bridge] render mode=full: large-ST mode=%u\n", large_st);
         if (const char* value = std::getenv("RRV_PCSX2_GS_FULL_HPO"); value && value[0] != '\0')

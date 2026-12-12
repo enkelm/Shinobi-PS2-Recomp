@@ -674,6 +674,7 @@ elseif(APPLE)
         src/lib/macos/ps2_dualsense_macos.mm
         src/lib/macos/ps2_sysstats_macos.mm
         src/lib/macos/ps2_ingame_menu_macos.mm
+        src/lib/macos/ps2_metal4_presenter.mm
     )
     target_sources(ps2_runtime PRIVATE
         ${PS2X_MACOS_OBJCXX_SOURCES}
@@ -684,7 +685,10 @@ elseif(APPLE)
         COMPILE_OPTIONS "-fobjc-arc"
         SKIP_PRECOMPILE_HEADERS ON
     )
-    target_compile_definitions(ps2_runtime PUBLIC PS2X_HAVE_PGS=1 PS2X_HAVE_PCSX2_GS=1)
+    target_compile_definitions(ps2_runtime PRIVATE
+        PS2X_METAL4_SHADER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/src/lib/macos/ps2_metal4_shaders.metal"
+    )
+    target_compile_definitions(ps2_runtime PUBLIC PS2X_HAVE_PGS=1 PS2X_HAVE_PCSX2_GS=1 PS2X_HAVE_METAL4=1)
     target_link_libraries(ps2_runtime PUBLIC
         "-framework Foundation"
         "-framework AppKit"
@@ -694,6 +698,29 @@ elseif(APPLE)
         "-framework GameController"
         "-framework CoreHaptics"
         "-framework Security"
+    )
+
+    add_executable(ShinobiMetal4SmokeTest
+        src/tools/metal4_smoke_test.mm
+        src/lib/macos/ps2_metal4_presenter.mm
+    )
+    set_source_files_properties(src/tools/metal4_smoke_test.mm src/lib/macos/ps2_metal4_presenter.mm PROPERTIES
+        COMPILE_OPTIONS "-fobjc-arc"
+        SKIP_PRECOMPILE_HEADERS ON
+    )
+    target_compile_features(ShinobiMetal4SmokeTest PRIVATE cxx_std_20)
+    target_include_directories(ShinobiMetal4SmokeTest PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/pcsx2-gs-bridge
+    )
+    target_compile_definitions(ShinobiMetal4SmokeTest PRIVATE
+        PS2X_METAL4_SHADER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/src/lib/macos/ps2_metal4_shaders.metal"
+    )
+    target_link_libraries(ShinobiMetal4SmokeTest PRIVATE
+        "-framework Foundation"
+        "-framework AppKit"
+        "-framework Metal"
+        "-framework QuartzCore"
     )
 endif()
 
